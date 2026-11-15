@@ -1,0 +1,15 @@
+.{
+    .name = .gris,
+    .fingerprint = 0xadf35cf0a9d6158a,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "build",
+        "src",
+        "docs",
+        "README.md",
+    },
+}
