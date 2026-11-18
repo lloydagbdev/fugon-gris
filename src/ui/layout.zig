@@ -101,10 +101,22 @@ pub const Tree = struct {
 
     /// Lays out the tree under `root` in `available` (the root's `.auto` size). Allocation is only for scratch.
     pub fn compute(t: *Tree, root: NodeId, available: Size) !void {
-        _ = t;
-        _ = root;
-        _ = available;
-        @panic("TODO");
+        var arena = std.heap.ArenaAllocator.init(t.gpa);
+        defer arena.deinit();
+
+        const n = nodeAt(t, root);
+        if (n.style.display == .none) {
+            zeroSubtree(t, root);
+            return;
+        }
+
+        const avail_w = sane(available.w);
+        const avail_h = sane(available.h);
+        const wanted_w = resolveLength(n.style.width, avail_w, true) orelse avail_w;
+        const wanted_h = resolveLength(n.style.height, avail_h, true) orelse avail_h;
+        const w = clampExtent(wanted_w, n.style.min_width, n.style.max_width);
+        const h = clampExtent(wanted_h, n.style.min_height, n.style.max_height);
+        try layoutNode(t, arena.allocator(), root, w, h, 0, 0);
     }
 
     /// Border box relative to the parent. Valid after `compute`.
@@ -132,6 +144,693 @@ pub const Tree = struct {
         return t.nodes.items[@backingInt(id)].content;
     }
 };
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Implementation
+//
+// Sizing runs twice over some subtrees: once to answer "how big would this be with this width" (`autoWidth`,
+// `autoHeightAtWidth`) and once to place everything for real. That keeps the two questions separate: sizes only
+// depend on the tree, positions only on the sizes.
+
+/// Upper bound on any resolved size, in logical pixels. Inputs may be `floatMax`; without a bound, adding a few of
+/// them overflows f32 to infinity, and the subtractions that follow then turn into NaN.
+const max_size: f32 = 1e7;
+
+/// Slack when deciding whether the next item fits on a line. Sums of f32 sizes of very different magnitudes carry
+/// rounding error, and an exact comparison would wrap a line for a fraction of a pixel.
+const fit_epsilon: f32 = 1e-4;
+
+const Axis = enum { x, y };
+
+/// One in-flow child while its line is solved.
+const Item = struct {
+    id: NodeId,
+    style: Style,
+    /// The flex base size: the main-axis border-box size before growing or shrinking.
+    basis: f32,
+    /// The final main-axis border-box size.
+    main: f32,
+    min_main: f32,
+    max_main: f32,
+    margin_main: f32,
+    margin_cross: f32,
+    frozen: bool = false,
+};
+
+/// A half-open range of items on one line.
+const Line = struct { start: usize, end: usize };
+
+const Arrangement = struct {
+    items: []Item,
+    lines: []Line,
+};
+
+fn nodeAt(t: *const Tree, id: NodeId) *Node {
+    return &t.nodes.items[@backingInt(id)];
+}
+
+/// Zero, or the input clamped to `max_size`. NaN, negative and infinite inputs are all safe.
+fn sane(v: f32) f32 {
+    if (!(v > 0)) return 0; // also NaN
+    return @min(v, max_size);
+}
+
+/// `sane`, then the CSS min/max clamps. A min above its max wins, as in CSS.
+fn clampExtent(v: f32, min: ?f32, max: ?f32) f32 {
+    var out = sane(v);
+    if (max) |m| out = @min(out, sane(m));
+    if (min) |m| out = @max(out, sane(m));
+    return out;
+}
+
+fn mainAxis(dir: style_mod.Direction) Axis {
+    return switch (dir) {
+        .row => .x,
+        .column => .y,
+    };
+}
+
+fn otherAxis(a: Axis) Axis {
+    return if (a == .x) .y else .x;
+}
+
+fn lengthOn(s: Style, a: Axis) style_mod.Length {
+    return switch (a) {
+        .x => s.width,
+        .y => s.height,
+    };
+}
+
+fn minOn(s: Style, a: Axis) ?f32 {
+    return switch (a) {
+        .x => s.min_width,
+        .y => s.min_height,
+    };
+}
+
+fn maxOn(s: Style, a: Axis) ?f32 {
+    return switch (a) {
+        .x => s.max_width,
+        .y => s.max_height,
+    };
+}
+
+fn edgesOn(e: style_mod.Edges, a: Axis) f32 {
+    return switch (a) {
+        .x => e.horizontal(),
+        .y => e.vertical(),
+    };
+}
+
+fn marginStart(s: Style, a: Axis) f32 {
+    return sane(switch (a) {
+        .x => s.margin.left,
+        .y => s.margin.top,
+    });
+}
+
+fn marginEnd(s: Style, a: Axis) f32 {
+    return sane(switch (a) {
+        .x => s.margin.right,
+        .y => s.margin.bottom,
+    });
+}
+
+fn marginOn(s: Style, a: Axis) f32 {
+    return marginStart(s, a) + marginEnd(s, a);
+}
+
+fn paddingBorderOn(s: Style, a: Axis) f32 {
+    return edgesOn(s.padding, a) + edgesOn(s.border, a);
+}
+
+/// Gap between items along the main axis (a row's columns, a column's rows).
+fn mainGapFor(s: Style, main: Axis) f32 {
+    return sane(if (main == .x) s.gap_x else s.gap_y);
+}
+
+/// Gap between lines, which runs along the cross axis.
+fn crossGapFor(s: Style, main: Axis) f32 {
+    return sane(if (main == .x) s.gap_y else s.gap_x);
+}
+
+/// A decided length, or null when it must come from the content (`auto`, or a fraction without a definite parent).
+fn resolveLength(len: style_mod.Length, parent_extent: f32, definite: bool) ?f32 {
+    switch (len) {
+        .auto => return null,
+        .px => |v| return sane(v),
+        .frac => |f| return if (definite) sane(sane(f) * sane(parent_extent)) else null,
+    }
+}
+
+fn isInFlow(s: Style) bool {
+    return s.display != .none and s.position != .absolute;
+}
+
+fn hasInFlowChild(t: *const Tree, id: NodeId) bool {
+    const n = nodeAt(t, id);
+    var child = n.first_child;
+    while (child) |cid| : (child = nodeAt(t, cid).next) {
+        if (isInFlow(nodeAt(t, cid).style)) return true;
+    }
+    return false;
+}
+
+fn zeroSubtree(t: *Tree, id: NodeId) void {
+    const n = nodeAt(t, id);
+    n.rect = .{};
+    n.content = .{};
+    var child = n.first_child;
+    while (child) |cid| : (child = nodeAt(t, cid).next) zeroSubtree(t, cid);
+}
+
+/// The border-box width the node wants when its width is `auto`: its content, measured without a width limit.
+fn autoWidth(t: *const Tree, id: NodeId) std.mem.Allocator.Error!f32 {
+    const n = nodeAt(t, id);
+    if (resolveLength(n.style.width, 0, false)) |w| return clampExtent(w, n.style.min_width, n.style.max_width);
+
+    const pad = paddingBorderOn(n.style, .x);
+    if (!hasInFlowChild(t, id)) {
+        var content: f32 = 0;
+        if (n.measure) |measure| content = sane(measure(n.measure_ctx, null).w);
+        return clampExtent(content + pad, n.style.min_width, n.style.max_width);
+    }
+
+    var content: f32 = 0;
+    if (n.style.direction == .row) {
+        // Max-content: one line, so the outer bases of all children plus the gaps between them.
+        var first = true;
+        var child = n.first_child;
+        while (child) |cid| : (child = nodeAt(t, cid).next) {
+            const cs = nodeAt(t, cid).style;
+            if (!isInFlow(cs)) continue;
+            if (!first) content += mainGapFor(n.style, .x);
+            content += try baseWidth(t, cid) + marginOn(cs, .x);
+            first = false;
+        }
+    } else {
+        var child = n.first_child;
+        while (child) |cid| : (child = nodeAt(t, cid).next) {
+            const cs = nodeAt(t, cid).style;
+            if (!isInFlow(cs)) continue;
+            content = @max(content, try hypotheticalWidth(t, cid) + marginOn(cs, .x));
+        }
+    }
+    return clampExtent(content + pad, n.style.min_width, n.style.max_width);
+}
+
+/// Flex base width from a decided width/basis, else from the content.
+fn baseWidth(t: *const Tree, id: NodeId) std.mem.Allocator.Error!f32 {
+    const n = nodeAt(t, id);
+    if (resolveLength(n.style.basis, 0, false)) |v| return clampExtent(v, n.style.min_width, n.style.max_width);
+    if (resolveLength(n.style.width, 0, false)) |v| return clampExtent(v, n.style.min_width, n.style.max_width);
+    return autoWidth(t, id);
+}
+
+/// A child's width when it is not the main axis: only a decided width wins over the content.
+fn hypotheticalWidth(t: *const Tree, id: NodeId) std.mem.Allocator.Error!f32 {
+    const n = nodeAt(t, id);
+    if (resolveLength(n.style.width, 0, false)) |v| return clampExtent(v, n.style.min_width, n.style.max_width);
+    return autoWidth(t, id);
+}
+
+/// The border-box height the node wants at `outer_w`, with its height `auto`. Text wraps at that width; row
+/// containers stack their lines, column containers stack their children.
+fn autoHeightAtWidth(scratch: std.mem.Allocator, t: *const Tree, id: NodeId, outer_w: f32) std.mem.Allocator.Error!f32 {
+    const n = nodeAt(t, id);
+    if (resolveLength(n.style.height, 0, false)) |h| return clampExtent(h, n.style.min_height, n.style.max_height);
+
+    const pad = paddingBorderOn(n.style, .y);
+    const content_w = sane(outer_w - paddingBorderOn(n.style, .x));
+    if (!hasInFlowChild(t, id)) {
+        var content: f32 = 0;
+        if (n.measure) |measure| content = sane(measure(n.measure_ctx, content_w).h);
+        return clampExtent(content + pad, n.style.min_height, n.style.max_height);
+    }
+
+    if (n.style.direction == .row) {
+        const arr = try arrange(scratch, t, id, content_w, null);
+        var content: f32 = 0;
+        var first = true;
+        for (arr.lines) |line| {
+            if (!first) content += crossGapFor(n.style, .x);
+            content += try lineCrossSize(scratch, t, n, arr.items[line.start..line.end], .x, null);
+            first = false;
+        }
+        return clampExtent(content + pad, n.style.min_height, n.style.max_height);
+    }
+
+    // Column: with no definite height there is nothing to wrap against, so one vertical stack of bases.
+    const arr = try arrange(scratch, t, id, content_w, null);
+    var content: f32 = 0;
+    var first = true;
+    for (arr.items) |it| {
+        if (!first) content += mainGapFor(n.style, .y);
+        content += it.main + it.margin_main;
+        first = false;
+    }
+    return clampExtent(content + pad, n.style.min_height, n.style.max_height);
+}
+
+/// The cross-axis border-box size of a child, given its final main-axis size, when its cross length is `auto`.
+fn crossAuto(scratch: std.mem.Allocator, t: *const Tree, id: NodeId, main_size: f32, main_ax: Axis) std.mem.Allocator.Error!f32 {
+    return if (main_ax == .x)
+        autoHeightAtWidth(scratch, t, id, main_size)
+    else
+        autoWidth(t, id);
+}
+
+/// The cross-axis extent of one line. A single-line container (`wrap == false`) with a definite cross content
+/// size gives its line that size; otherwise a line is as tall (or wide) as its biggest item. `content_cross` is
+/// null while a container's own cross size is being measured from the content.
+fn lineCrossSize(
+    scratch: std.mem.Allocator,
+    t: *const Tree,
+    node: *const Node,
+    items: []const Item,
+    main_ax: Axis,
+    content_cross: ?f32,
+) std.mem.Allocator.Error!f32 {
+    if (!node.style.wrap and content_cross != null) return content_cross.?;
+
+    const cross_ax = otherAxis(main_ax);
+    var out: f32 = 0;
+    for (items) |it| {
+        const c = nodeAt(t, it.id);
+        const decided = if (content_cross) |extent|
+            resolveLength(lengthOn(c.style, cross_ax), extent, true)
+        else
+            resolveLength(lengthOn(c.style, cross_ax), 0, false);
+        const cross_size = if (decided) |v|
+            clampExtent(v, minOn(c.style, cross_ax), maxOn(c.style, cross_ax))
+        else
+            try crossAuto(scratch, t, it.id, it.main, main_ax);
+        out = @max(out, cross_size + it.margin_cross);
+    }
+    return out;
+}
+
+/// The flex base size on `main_ax`: `basis`, then the size on that axis, then the content. `cross_hint` is the
+/// border-box size the child's cross axis will get, which a column's content height needs to wrap text correctly.
+fn flexBasis(
+    scratch: std.mem.Allocator,
+    t: *const Tree,
+    id: NodeId,
+    main_ax: Axis,
+    parent_extent: f32,
+    definite: bool,
+    cross_hint: ?f32,
+) std.mem.Allocator.Error!f32 {
+    const n = nodeAt(t, id);
+    if (resolveLength(n.style.basis, parent_extent, definite)) |v| {
+        return clampExtent(v, minOn(n.style, main_ax), maxOn(n.style, main_ax));
+    }
+    if (resolveLength(lengthOn(n.style, main_ax), parent_extent, definite)) |v| {
+        return clampExtent(v, minOn(n.style, main_ax), maxOn(n.style, main_ax));
+    }
+    const content = switch (main_ax) {
+        .x => try autoWidth(t, id),
+        .y => try autoHeightAtWidth(scratch, t, id, cross_hint orelse try autoWidth(t, id)),
+    };
+    return clampExtent(content, minOn(n.style, main_ax), maxOn(n.style, main_ax));
+}
+
+/// The cross size a child will get from `.stretch` or an explicit length, when that is already decided before the
+/// flex main sizes are solved. Null when it has to be measured from the content.
+fn crossHint(child: Style, parent: Style, cross_extent: ?f32) ?f32 {
+    const main_ax = mainAxis(parent.direction);
+    const cross_ax = otherAxis(main_ax);
+    const extent = cross_extent orelse return null;
+    if (resolveLength(lengthOn(child, cross_ax), extent, true)) |v| {
+        return clampExtent(v, minOn(child, cross_ax), maxOn(child, cross_ax));
+    }
+    const alignment = child.align_self orelse parent.align_items;
+    if (alignment == .stretch and !parent.wrap) {
+        return clampExtent(sane(extent - marginOn(child, cross_ax)), minOn(child, cross_ax), maxOn(child, cross_ax));
+    }
+    return null;
+}
+
+fn scaledShrink(it: Item) f32 {
+    return sane(sane(it.style.shrink) * it.basis);
+}
+
+/// Distributes positive free space by `grow`, freezing items that hit a min or max as in CSS.
+fn growItems(items: []Item, free: f32) void {
+    var remaining = free;
+    for (items) |*it| it.frozen = !(sane(it.style.grow) > 0);
+
+    var pass: usize = 0;
+    while (pass <= items.len) : (pass += 1) {
+        var sum_grow: f32 = 0;
+        for (items) |it| {
+            if (!it.frozen) sum_grow += sane(it.style.grow);
+        }
+        if (!(sum_grow > 0)) break;
+        const per = remaining / sum_grow;
+        var violated = false;
+        for (items) |*it| {
+            if (it.frozen) continue;
+            const target = sane(it.main + per * sane(it.style.grow));
+            const clamped = clampExtent(target, it.min_main, it.max_main);
+            if (clamped != target) {
+                remaining -= clamped - it.main;
+                it.main = clamped;
+                it.frozen = true;
+                violated = true;
+            }
+        }
+        if (!violated) {
+            for (items) |*it| {
+                if (it.frozen) continue;
+                it.main = clampExtent(it.main + per * sane(it.style.grow), it.min_main, it.max_main);
+            }
+            break;
+        }
+    }
+}
+
+/// Distributes overflow by `shrink * basis`, freezing items that hit a min or max as in CSS.
+fn shrinkItems(items: []Item, overflow: f32) void {
+    var remaining = overflow;
+    for (items) |*it| it.frozen = !(scaledShrink(it.*) > 0);
+
+    var pass: usize = 0;
+    while (pass <= items.len) : (pass += 1) {
+        var sum_scaled: f32 = 0;
+        for (items) |it| {
+            if (!it.frozen) sum_scaled += scaledShrink(it);
+        }
+        if (!(sum_scaled > 0)) break;
+        const per = remaining / sum_scaled;
+        var violated = false;
+        for (items) |*it| {
+            if (it.frozen) continue;
+            const target = sane(it.main - per * scaledShrink(it.*));
+            const clamped = clampExtent(target, it.min_main, it.max_main);
+            if (clamped != target) {
+                remaining -= it.main - clamped;
+                it.main = clamped;
+                it.frozen = true;
+                violated = true;
+            }
+        }
+        if (!violated) {
+            for (items) |*it| {
+                if (it.frozen) continue;
+                it.main = clampExtent(it.main - per * scaledShrink(it.*), it.min_main, it.max_main);
+            }
+            break;
+        }
+    }
+}
+
+fn distribute(items: []Item, content_main: f32, gap: f32) void {
+    var used: f32 = 0;
+    for (items, 0..) |it, i| {
+        used += it.basis + it.margin_main;
+        if (i > 0) used += gap;
+    }
+    const free = content_main - used;
+    if (free > 0) growItems(items, free) else if (free < 0) shrinkItems(items, -free);
+    for (items) |*it| it.main = clampExtent(it.main, it.min_main, it.max_main);
+}
+
+/// Solves the main axis: bases, line breaks, then grow/shrink per line. When `content_h` is null a column's main
+/// axis is content-sized, so there is no free space to distribute and nothing to wrap against.
+fn arrange(
+    scratch: std.mem.Allocator,
+    t: *const Tree,
+    id: NodeId,
+    content_w: f32,
+    content_h: ?f32,
+) std.mem.Allocator.Error!Arrangement {
+    const n = nodeAt(t, id);
+    const main_ax = mainAxis(n.style.direction);
+    const cross_ax = otherAxis(main_ax);
+    const content_main = if (main_ax == .x) content_w else (content_h orelse 0);
+    const main_definite = main_ax == .x or content_h != null;
+    const cross_extent: ?f32 = if (cross_ax == .x) content_w else content_h;
+
+    var items: std.ArrayList(Item) = .empty;
+    var child = n.first_child;
+    while (child) |cid| : (child = nodeAt(t, cid).next) {
+        const cs = nodeAt(t, cid).style;
+        if (!isInFlow(cs)) continue;
+        const hint = crossHint(cs, n.style, cross_extent);
+        const basis = try flexBasis(scratch, t, cid, main_ax, content_main, main_definite, hint);
+        try items.append(scratch, .{
+            .id = cid,
+            .style = cs,
+            .basis = basis,
+            .main = basis,
+            .min_main = if (minOn(cs, main_ax)) |v| sane(v) else 0,
+            .max_main = if (maxOn(cs, main_ax)) |v| sane(v) else max_size,
+            .margin_main = marginOn(cs, main_ax),
+            .margin_cross = marginOn(cs, cross_ax),
+        });
+    }
+
+    var lines: std.ArrayList(Line) = .empty;
+    if (items.items.len == 0 or !main_definite) {
+        if (items.items.len > 0) try lines.append(scratch, .{ .start = 0, .end = items.items.len });
+    } else if (!n.style.wrap) {
+        try lines.append(scratch, .{ .start = 0, .end = items.items.len });
+    } else {
+        const gap = mainGapFor(n.style, main_ax);
+        var start: usize = 0;
+        var used: f32 = 0;
+        for (items.items, 0..) |it, i| {
+            const outer = it.basis + it.margin_main;
+            if (i == start) {
+                used = outer;
+                continue;
+            }
+            const needed = used + gap + outer;
+            if (needed > content_main + fit_epsilon) {
+                try lines.append(scratch, .{ .start = start, .end = i });
+                start = i;
+                used = outer;
+            } else {
+                used = needed;
+            }
+        }
+        if (start < items.items.len) try lines.append(scratch, .{ .start = start, .end = items.items.len });
+    }
+
+    if (main_definite) {
+        for (lines.items) |line| {
+            distribute(items.items[line.start..line.end], content_main, mainGapFor(n.style, main_ax));
+        }
+    }
+    return .{ .items = items.items, .lines = lines.items };
+}
+
+/// The space the items on one line take, margins and gaps included.
+fn usedMain(items: []const Item, gap: f32) f32 {
+    var used: f32 = 0;
+    for (items, 0..) |it, i| {
+        if (i > 0) used += gap;
+        used += it.main + it.margin_main;
+    }
+    return used;
+}
+
+const Justify = struct { offset: f32, spacing: f32 };
+
+/// The start offset and the between-item spacing `justify` asks for given the free space on a line. Packed at
+/// the start when there is none.
+fn justifyFor(kind: style_mod.Justify, free: f32, count: usize, gap: f32) Justify {
+    var out = Justify{ .offset = 0, .spacing = gap };
+    if (!(free > 0) or count == 0) return out;
+    switch (kind) {
+        .start => {},
+        .center => out.offset = free / 2,
+        .end => out.offset = free,
+        .space_between => if (count > 1) {
+            out.spacing = gap + free / @as(f32, @floatFromInt(count - 1));
+        },
+        .space_around => {
+            const n: f32 = @floatFromInt(count);
+            out.spacing = gap + free / n;
+            out.offset = free / (2 * n);
+        },
+        .space_evenly => {
+            const n: f32 = @floatFromInt(count + 1);
+            out.spacing = gap + free / n;
+            out.offset = free / n;
+        },
+    }
+    return out;
+}
+
+/// Lays out the children of `id` inside its content box, then its absolutely positioned children against its
+/// padding box.
+fn layoutChildren(
+    t: *Tree,
+    scratch: std.mem.Allocator,
+    id: NodeId,
+    content_w: f32,
+    content_h: f32,
+) std.mem.Allocator.Error!void {
+    const n = nodeAt(t, id);
+    const arr = try arrange(scratch, t, id, content_w, content_h);
+    const main_ax = mainAxis(n.style.direction);
+    const cross_ax = otherAxis(main_ax);
+    const content_main = if (main_ax == .x) content_w else content_h;
+    const content_cross = if (cross_ax == .x) content_w else content_h;
+    const main_gap = mainGapFor(n.style, main_ax);
+    const cross_gap = crossGapFor(n.style, main_ax);
+    const origin_x = sane(n.style.border.left) + sane(n.style.padding.left);
+    const origin_y = sane(n.style.border.top) + sane(n.style.padding.top);
+
+    var line_offset: f32 = 0;
+    for (arr.lines, 0..) |line, line_index| {
+        const line_items = arr.items[line.start..line.end];
+        if (line_index > 0) line_offset += cross_gap;
+
+        const line_cross = try lineCrossSize(scratch, t, n, line_items, main_ax, content_cross);
+        const free = content_main - usedMain(line_items, main_gap);
+        const justify = justifyFor(n.style.justify, free, line_items.len, main_gap);
+
+        var cursor = justify.offset;
+        for (line_items, 0..) |it, i| {
+            if (i > 0) cursor += justify.spacing;
+            const c = nodeAt(t, it.id);
+            const alignment = c.style.align_self orelse n.style.align_items;
+
+            var cross_size: f32 = undefined;
+            if (resolveLength(lengthOn(c.style, cross_ax), content_cross, true)) |v| {
+                cross_size = clampExtent(v, minOn(c.style, cross_ax), maxOn(c.style, cross_ax));
+            } else if (alignment == .stretch) {
+                cross_size = clampExtent(sane(line_cross - it.margin_cross), minOn(c.style, cross_ax), maxOn(c.style, cross_ax));
+            } else {
+                cross_size = try crossAuto(scratch, t, it.id, it.main, main_ax);
+            }
+
+            const outer_cross = cross_size + it.margin_cross;
+            const cross_start: f32 = switch (alignment) {
+                .start, .stretch => 0,
+                .center => (line_cross - outer_cross) / 2,
+                .end => line_cross - outer_cross,
+            };
+            const cross_pos = line_offset + cross_start + marginStart(c.style, cross_ax);
+            const main_pos = cursor + marginStart(c.style, main_ax);
+
+            const w = if (main_ax == .x) it.main else cross_size;
+            const h = if (main_ax == .y) it.main else cross_size;
+            const x = origin_x + if (main_ax == .x) main_pos else cross_pos;
+            const y = origin_y + if (main_ax == .y) main_pos else cross_pos;
+            try layoutNode(t, scratch, it.id, w, h, x, y);
+
+            cursor += it.margin_main + it.main;
+        }
+        line_offset += line_cross;
+    }
+
+    // Absolute children are out of the flow; place them against the padding box.
+    const padding_box_w = sane(n.rect.w - edgesOn(n.style.border, .x));
+    const padding_box_h = sane(n.rect.h - edgesOn(n.style.border, .y));
+    const padding_box_x = sane(n.style.border.left);
+    const padding_box_y = sane(n.style.border.top);
+    var child = n.first_child;
+    while (child) |cid| : (child = nodeAt(t, cid).next) {
+        const cs = nodeAt(t, cid).style;
+        if (cs.display == .none) {
+            zeroSubtree(t, cid);
+        } else if (cs.position == .absolute) {
+            try layoutAbsolute(t, scratch, cid, content_w, content_h, padding_box_w, padding_box_h, padding_box_x, padding_box_y);
+        }
+    }
+}
+
+/// Places one absolutely positioned child in the parent's padding box.
+fn layoutAbsolute(
+    t: *Tree,
+    scratch: std.mem.Allocator,
+    id: NodeId,
+    parent_content_w: f32,
+    parent_content_h: f32,
+    padding_box_w: f32,
+    padding_box_h: f32,
+    padding_box_x: f32,
+    padding_box_y: f32,
+) std.mem.Allocator.Error!void {
+    const n = nodeAt(t, id);
+    const inset = n.style.inset;
+    const left: ?f32 = if (inset.left) |v| sane(v) else null;
+    const right: ?f32 = if (inset.right) |v| sane(v) else null;
+    const top: ?f32 = if (inset.top) |v| sane(v) else null;
+    const bottom: ?f32 = if (inset.bottom) |v| sane(v) else null;
+
+    var w: f32 = undefined;
+    if (resolveLength(n.style.width, parent_content_w, true)) |v| {
+        w = clampExtent(v, n.style.min_width, n.style.max_width);
+    } else if (left != null and right != null) {
+        w = clampExtent(sane(padding_box_w - left.? - right.?), n.style.min_width, n.style.max_width);
+    } else {
+        w = clampExtent(try autoWidth(t, id), n.style.min_width, n.style.max_width);
+    }
+
+    var h: f32 = undefined;
+    if (resolveLength(n.style.height, parent_content_h, true)) |v| {
+        h = clampExtent(v, n.style.min_height, n.style.max_height);
+    } else if (top != null and bottom != null) {
+        h = clampExtent(sane(padding_box_h - top.? - bottom.?), n.style.min_height, n.style.max_height);
+    } else {
+        h = clampExtent(try autoHeightAtWidth(scratch, t, id, w), n.style.min_height, n.style.max_height);
+    }
+
+    const x = padding_box_x + if (left) |v| v else if (right) |v| padding_box_w - v - w else 0;
+    const y = padding_box_y + if (top) |v| v else if (bottom) |v| padding_box_h - v - h else 0;
+    try layoutNode(t, scratch, id, w, h, x, y);
+}
+
+/// Sets the border box of `id` and lays out its subtree. `w`/`h` are already final and finite.
+fn layoutNode(t: *Tree, scratch: std.mem.Allocator, id: NodeId, w: f32, h: f32, x: f32, y: f32) std.mem.Allocator.Error!void {
+    const n = nodeAt(t, id);
+    if (n.style.display == .none) {
+        zeroSubtree(t, id);
+        return;
+    }
+    const bw = sane(w);
+    const bh = sane(h);
+    n.rect = .{ .x = x, .y = y, .w = bw, .h = bh };
+
+    const content_w = sane(bw - paddingBorderOn(n.style, .x));
+    const content_h = sane(bh - paddingBorderOn(n.style, .y));
+    try layoutChildren(t, scratch, id, content_w, content_h);
+    n.content = contentExtent(t, id, content_w);
+}
+
+/// How far the in-flow children reach from the border-box origin, plus this node's padding and border on the far
+/// side. A leaf reports what its measure says; a node without children reports nothing.
+fn contentExtent(t: *const Tree, id: NodeId, content_w: f32) Size {
+    const n = nodeAt(t, id);
+    if (!hasInFlowChild(t, id)) {
+        if (n.measure) |measure| {
+            // The module doc: max-content width, and the height that width of box asks for.
+            const max = measure(n.measure_ctx, null);
+            const fit = measure(n.measure_ctx, content_w);
+            return .{ .w = sane(max.w), .h = sane(fit.h) };
+        }
+        return .{};
+    }
+
+    var w: f32 = 0;
+    var h: f32 = 0;
+    var child = n.first_child;
+    while (child) |cid| : (child = nodeAt(t, cid).next) {
+        const cn = nodeAt(t, cid);
+        if (!isInFlow(cn.style)) continue;
+        w = @max(w, sane(cn.rect.x + cn.rect.w) + marginEnd(cn.style, .x));
+        h = @max(h, sane(cn.rect.y + cn.rect.h) + marginEnd(cn.style, .y));
+    }
+    return .{
+        .w = sane(w + sane(n.style.padding.right) + sane(n.style.border.right)),
+        .h = sane(h + sane(n.style.padding.bottom) + sane(n.style.border.bottom)),
+    };
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Tests: the specification. A test here is wrong only if the semantics above say so; fix the code, not the test.
