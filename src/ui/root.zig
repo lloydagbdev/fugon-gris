@@ -8,6 +8,7 @@ pub const entity = @import("entity.zig");
 pub const hit = @import("hit.zig");
 pub const element = @import("element.zig");
 pub const paint = @import("paint.zig");
+pub const app = @import("app.zig");
 
 test {
     _ = style;
@@ -17,4 +18,5 @@ test {
     _ = hit;
     _ = element;
     _ = paint;
+    _ = app;
 }
