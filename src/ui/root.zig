@@ -5,10 +5,12 @@ pub const style = @import("style.zig");
 pub const layout = @import("layout.zig");
 pub const text = @import("text.zig");
 pub const entity = @import("entity.zig");
+pub const hit = @import("hit.zig");
 
 test {
     _ = style;
     _ = layout;
     _ = text;
     _ = entity;
+    _ = hit;
 }
