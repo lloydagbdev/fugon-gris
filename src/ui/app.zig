@@ -111,6 +111,9 @@ pub const Core = struct {
     has_built: bool = false,
     /// Device pixels per logical pixel, set by the host before `frame`; what `Cx.scale` shows.
     scale: f32 = 1,
+    /// The element context of the current build. Elements point at it (`Element.ctx`) and painting reads it, so it must outlive
+    /// `rebuild`; do not move the `Core` after the first frame.
+    ctx: element.Ctx = undefined,
 
     pub fn init(gpa: std.mem.Allocator, text_spec: element.TextSpec, root: Root, opts: Options) Core {
         return .{
@@ -266,9 +269,9 @@ pub const Core = struct {
         // Focus holds a node of the build the events were routed against: read its key before the arena reset.
         const focused_key = c.focusedElementKey();
         _ = c.arena.reset(.retain_capacity);
-        var ctx = element.Ctx.init(c.arena.allocator(), c.text_spec);
+        c.ctx = element.Ctx.init(c.arena.allocator(), c.text_spec);
         var cx = Cx{
-            .ui = &ctx,
+            .ui = &c.ctx,
             .store = &c.store,
             .bounds = bounds,
             .scale = c.scale,
@@ -511,6 +514,14 @@ test "the first frame builds; a quiet second frame does not" {
     const r2 = try f.frame(&.{}, null);
     try testing.expect(!r2.rebuilt);
     try testing.expectEqual(@as(u32, 1), f.demo.renders);
+}
+
+test "elements point at the Core's context, which outlives the rebuild (painting reads it)" {
+    var f: Fx = .{};
+    f.init();
+    defer f.deinit();
+    _ = try f.frame(&.{}, null);
+    try testing.expect(f.core.built.elements.items[0].ctx == &f.core.ctx);
 }
 
 test "a click runs the handler once and the tree shows the new state" {
