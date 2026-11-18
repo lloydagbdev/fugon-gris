@@ -55,7 +55,20 @@ const Demo = struct {
                 .child(ui.widgets.checkbox(cx, "option", &d.checked))
                 .child(ui.widgets.input(cx, &d.name, "name").w(220))
                 .child(cx.print("checked: {}  name: {s}", .{ d.checked, d.name.text() })))
+            .child(extras(d, cx))
             .child(cx.div().gap(24).itemsStart().child(list).child(cards));
+    }
+
+    /// Shows what the checkbox above controls: display none, justify, an absolutely placed badge, a clipped box.
+    fn extras(d: *Demo, cx: *ui.app.Cx) *ui.element.Element {
+        const detail = cx.div().p(8).bg(panel).rounded(6).child(cx.text("shown while the checkbox is on"));
+        if (!d.checked) _ = detail.hidden();
+        const badge = cx.div().absolute(.{ .top = -6, .right = -6 }).px(6).bg(accent).rounded(8)
+            .child(cx.text("new").textColor(ui.Color.rgb(255, 255, 255)));
+        return cx.div().w(420).gap(10).itemsCenter().justify(.space_between)
+            .child(detail)
+            .child(cx.div().w(90).h(30).bg(panel).rounded(6).child(badge))
+            .child(cx.div().w(80).h(30).clip().bg(panel).rounded(6).child(cx.text("clipped: this text is long").noShrink()));
     }
 };
 
