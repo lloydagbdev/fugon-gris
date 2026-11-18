@@ -1170,6 +1170,34 @@ test "wrapping text: the height follows the width it is given" {
     try expectRect(r(0, 0, 100, 60), t.rect(a));
 }
 
+test "fit-content: an auto-sized item that is not stretched is at most as wide as the space it has" {
+    var t = Tree.init(testing.allocator);
+    defer t.deinit();
+    var ft: FakeText = .{ .chars = 25 };
+    const root = try t.add(null, .{ .direction = .column, .width = .{ .px = 100 }, .height = .{ .px = 300 }, .align_items = .start });
+    const a = try textLeaf(&t, root, &ft, .{});
+    const box = try t.add(root, .{ .padding = .all(5) });
+    const b = try textLeaf(&t, box, &ft, .{});
+    try t.compute(root, .{ .w = 999, .h = 999 });
+    try expectRect(r(0, 0, 100, 60), t.rect(a));
+    try expectRect(r(0, 60, 100, 70), t.rect(box));
+    try expectRect(r(5, 5, 90, 60), t.rect(b));
+}
+
+test "fit-content does not shrink an item whose content fits, and a row item takes what the main axis gives it" {
+    var t = Tree.init(testing.allocator);
+    defer t.deinit();
+    var short: FakeText = .{ .chars = 3 };
+    var long: FakeText = .{ .chars = 30 };
+    const root = try t.add(null, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .align_items = .start });
+    const a = try textLeaf(&t, root, &short, .{});
+    const b = try textLeaf(&t, root, &long, .{});
+    try t.compute(root, .{ .w = 999, .h = 999 });
+    try expectRect(r(0, 0, 30, 20), t.rect(a));
+    // b shrinks to the 70 left and wraps at 7 characters: 5 lines
+    try expectRect(r(30, 0, 70, 100), t.rect(b));
+}
+
 test "min and max clamp an explicit size" {
     var t = Tree.init(testing.allocator);
     defer t.deinit();
