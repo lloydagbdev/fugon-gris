@@ -742,3 +742,51 @@ test "headless smoke: a frame paints a background pixel (skipped without a headl
     try gpu.readPixels(&window, &px);
     try testing.expect(px[(24 * 64 + 32) * 4] > 200 and px[(24 * 64 + 32) * 4 + 1] < 50);
 }
+
+test "headless: text drawn with a real font reaches the pixels, the whole demo-style tree paints (skipped without a headless GPU)" {
+    const Page = struct {
+        field: *@import("widgets.zig").TextField,
+        fn render(p: *@This(), cx: *Cx) *element.Element {
+            const widgets = @import("widgets.zig");
+            return cx.div().flexCol().wFull().hFull().bg(.{ .r = 0, .g = 0, .b = 0 }).p(4).gap(4)
+                .child(cx.text("Hello ui").textColor(.{ .r = 255, .g = 255, .b = 255 }))
+                .child(widgets.input(cx, p.field, "in"))
+                .child(widgets.checkbox(cx, "opt", &checked));
+        }
+        var checked: bool = true;
+    };
+    var window = gris.Window.init(testing.allocator, .{ .headless = true, .size = .{ .w = 200, .h = 100 } }) catch return error.SkipZigTest;
+    defer window.deinit();
+    var gpu = gris.Gpu.init(testing.allocator, &window) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var fonts = try gris.Fonts.init(testing.allocator);
+    defer fonts.deinit();
+    const font = fonts.load(.{ .family = "monospace", .size = 16 }) catch return error.SkipZigTest;
+    var field = @import("widgets.zig").TextField.init(testing.allocator);
+    defer field.deinit();
+    try field.setText("typed");
+    var page: Page = .{ .field = &field };
+    var core = Core.init(testing.allocator, element.TextSpec.fromFont(font), Root.of(Page, &page, Page.render), .{});
+    defer core.deinit();
+    const fr = window.nextFrame().?;
+    _ = try core.frame(fr.events, fr.bounds, fr.pointer, 0);
+    var canvas = gpu.begin(&window) orelse return error.SkipZigTest;
+    var gp: paint_mod.GrisPainter = .{ .canvas = &canvas };
+    paint_mod.paint(&core.built, &core.hit_state, gp.painter());
+    canvas.end();
+    const w: usize = @intFromFloat(fr.bounds.w * fr.scale);
+    const h: usize = @intFromFloat(fr.bounds.h * fr.scale);
+    const px = try testing.allocator.alloc(u8, w * h * 4);
+    defer testing.allocator.free(px);
+    try gpu.readPixels(&window, px);
+    // Bright pixels (white text) in the first line's band, and the input's surface colour somewhere below it.
+    var bright: usize = 0;
+    var surface: usize = 0;
+    for (0..h) |y| for (0..w) |x| {
+        const i = (y * w + x) * 4;
+        if (px[i] > 180 and px[i + 1] > 180 and px[i + 2] > 180 and y < h / 3) bright += 1;
+        if (px[i] == 36 and px[i + 1] == 39 and px[i + 2] == 48) surface += 1;
+    };
+    try testing.expect(bright > 20);
+    try testing.expect(surface > 200);
+}
