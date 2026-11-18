@@ -39,91 +39,248 @@ fn typeHash(comptime T: type) u64 {
 
 pub const Store = struct {
     gpa: std.mem.Allocator,
+    slots: std.ArrayList(Slot) = .empty,
+    /// Head of the intrusive free list threaded through released slots by `Slot.next_free`.
+    free_head: u32 = no_slot,
+    /// Bumped by every `notify`; `Slot.seen_epoch` compares against it to visit each slot at most once.
+    epoch: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Store {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(s: *Store) void {
-        _ = s;
-        @panic("TODO");
+        for (s.slots.items) |*slot| {
+            if (slot.ptr) |ptr| {
+                if (slot.destroy) |destroy| destroy(ptr, s.gpa);
+                slot.ptr = null;
+            }
+            slot.subscribers.deinit(s.gpa);
+            slot.subscribers = .empty;
+        }
+        s.slots.deinit(s.gpa);
+        s.slots = .empty;
+        s.free_head = no_slot;
     }
 
     pub fn create(s: *Store, comptime T: type, value: T) !Entity(T) {
-        _ = s;
-        _ = value;
-        @panic("TODO");
+        var index = s.free_head;
+        const reusing = index != no_slot;
+        if (reusing) {
+            s.free_head = s.slots.items[@as(usize, index)].next_free;
+        } else {
+            // The last u32 is the free-list sentinel, so no slot can use it as an index.
+            if (s.slots.items.len >= max_slots) return error.OutOfMemory;
+            index = @intCast(s.slots.items.len);
+        }
+
+        const ptr = try s.gpa.create(T);
+        errdefer s.gpa.destroy(ptr);
+        ptr.* = value;
+
+        if (!reusing) try s.slots.append(s.gpa, .{});
+
+        const slot = &s.slots.items[@as(usize, index)];
+        slot.ptr = ptr;
+        slot.type_hash = typeHash(T);
+        slot.destroy = destroyFor(T);
+        slot.dirty = false;
+        slot.next_free = no_slot;
+        if (slot.generation == 0) slot.generation = 1;
+        return .{ .index = index, .generation = slot.generation };
     }
 
     /// Null for a released entity.
     pub fn get(s: *Store, comptime T: type, e: Entity(T)) ?*T {
-        _ = s;
-        _ = e;
-        @panic("TODO");
+        return s.getAny(T, e.any());
     }
 
     /// Null for a released entity or when `e` is not a `T`.
     pub fn getAny(s: *Store, comptime T: type, e: AnyEntity) ?*T {
-        _ = s;
-        _ = e;
-        @panic("TODO");
+        if (!s.liveAny(e)) return null;
+        const slot = &s.slots.items[@as(usize, e.index)];
+        if (slot.type_hash != typeHash(T)) return null;
+        return @ptrCast(@alignCast(slot.ptr.?));
     }
 
     pub fn release(s: *Store, e: anytype) void {
-        _ = s;
-        _ = e;
-        @panic("TODO");
+        const a = asAny(e);
+        if (!s.liveAny(a)) return;
+        const slot = &s.slots.items[@as(usize, a.index)];
+
+        if (slot.ptr) |ptr| {
+            if (slot.destroy) |destroy| destroy(ptr, s.gpa);
+        }
+        slot.ptr = null;
+        slot.destroy = null;
+        slot.type_hash = 0;
+        slot.dirty = false;
+        slot.generation +%= 1;
+        if (slot.generation == 0) slot.generation = 1;
+
+        // Drop every subscription to the released entity, so no other slot keeps a stale handle.
+        for (s.slots.items) |*other| removeSubscriber(other, a);
+        slot.subscribers.deinit(s.gpa);
+        slot.subscribers = .empty;
+
+        // Intrusive free list: release allocates nothing and cannot fail.
+        slot.next_free = s.free_head;
+        s.free_head = a.index;
     }
 
     pub fn isLive(s: *const Store, e: anytype) bool {
-        _ = s;
-        _ = e;
-        @panic("TODO");
+        return s.liveAny(asAny(e));
     }
 
     pub fn notify(s: *Store, e: anytype) void {
-        _ = s;
-        _ = e;
-        @panic("TODO");
+        const a = asAny(e);
+        if (!s.liveAny(a)) return;
+
+        s.epoch +%= 1;
+        if (s.epoch == 0) {
+            // Wrapped: clear every mark so that no slot looks visited in the new epoch.
+            for (s.slots.items) |*slot| slot.seen_epoch = 0;
+            s.epoch = 1;
+        }
+        const epoch = s.epoch;
+
+        // Depth-first walk over the subscription graph, with the worklist threaded through the slots
+        // themselves (`Slot.stack_next`): notifying allocates nothing. `seen_epoch` visits each slot at
+        // most once, so cycles terminate.
+        var head = a.index;
+        s.slots.items[@as(usize, head)].seen_epoch = epoch;
+        s.slots.items[@as(usize, head)].stack_next = no_slot;
+
+        while (head != no_slot) {
+            const slot = &s.slots.items[@as(usize, head)];
+            head = slot.stack_next;
+            slot.dirty = true;
+            for (slot.subscribers.items) |sub| {
+                if (!s.liveAny(sub)) continue;
+                const target = &s.slots.items[@as(usize, sub.index)];
+                if (target.seen_epoch == epoch) continue;
+                target.seen_epoch = epoch;
+                target.stack_next = head;
+                head = sub.index;
+            }
+        }
     }
 
     /// Notifying `source` also notifies `subscriber`. Subscribing twice is the same as once.
     pub fn subscribe(s: *Store, source: anytype, subscriber: anytype) !void {
-        _ = s;
-        _ = source;
-        _ = subscriber;
-        @panic("TODO");
+        const src = asAny(source);
+        const sub = asAny(subscriber);
+        // A stale handle is a no-op, as everywhere else.
+        if (!s.liveAny(src) or !s.liveAny(sub)) return;
+        const slot = &s.slots.items[@as(usize, src.index)];
+        for (slot.subscribers.items) |existing| {
+            if (sameEntity(existing, sub)) return;
+        }
+        try slot.subscribers.append(s.gpa, sub);
     }
 
     pub fn unsubscribe(s: *Store, source: anytype, subscriber: anytype) void {
-        _ = s;
-        _ = source;
-        _ = subscriber;
-        @panic("TODO");
+        const src = asAny(source);
+        if (!s.liveAny(src)) return;
+        removeSubscriber(&s.slots.items[@as(usize, src.index)], asAny(subscriber));
     }
 
     pub fn isDirty(s: *const Store, e: anytype) bool {
-        _ = s;
-        _ = e;
-        @panic("TODO");
+        const a = asAny(e);
+        if (!s.liveAny(a)) return false;
+        return s.slots.items[@as(usize, a.index)].dirty;
     }
 
     pub fn anyDirty(s: *const Store) bool {
-        _ = s;
-        @panic("TODO");
+        for (s.slots.items) |slot| {
+            if (slot.dirty) return true;
+        }
+        return false;
     }
 
     pub fn clean(s: *Store, e: anytype) void {
-        _ = s;
-        _ = e;
-        @panic("TODO");
+        const a = asAny(e);
+        if (!s.liveAny(a)) return;
+        s.slots.items[@as(usize, a.index)].dirty = false;
     }
 
     pub fn cleanAll(s: *Store) void {
-        _ = s;
-        @panic("TODO");
+        for (s.slots.items) |*slot| slot.dirty = false;
+    }
+
+    fn liveAny(s: *const Store, e: AnyEntity) bool {
+        if (e.index >= s.slots.items.len) return false;
+        const slot = &s.slots.items[@as(usize, e.index)];
+        return slot.ptr != null and slot.generation == e.generation and slot.type_hash == e.type_hash;
     }
 };
+
+/// The free-list sentinel, and the reason a store holds fewer than `no_slot` slots: a handle's index is a `u32`.
+const no_slot: u32 = std.math.maxInt(u32);
+
+/// Slots are indexed by `u32`, the largest index being `no_slot - 1`.
+const max_slots: usize = std.math.maxInt(u32);
+
+/// One slot: the type-erased value and the state that outlives the values that use it.
+const Slot = struct {
+    /// Bumped on reuse; a handle is live only when it carries the slot's current generation.
+    generation: u32 = 0,
+    type_hash: u64 = 0,
+    /// The allocated value, or null when the slot is free.
+    ptr: ?*anyopaque = null,
+    /// Calls `T.deinit(gpa)` when `T` has one, then frees the value itself.
+    destroy: ?*const fn (ptr: *anyopaque, gpa: std.mem.Allocator) void = null,
+    dirty: bool = false,
+    /// Entities notified when this one is notified.
+    subscribers: std.ArrayList(AnyEntity) = .empty,
+    /// Next free slot; only meaningful while `ptr` is null.
+    next_free: u32 = no_slot,
+    /// The `Store.epoch` of the `notify` that last visited this slot.
+    seen_epoch: u64 = 0,
+    /// Intrusive worklist link used by `notify`; not meaningful outside it.
+    stack_next: u32 = no_slot,
+};
+
+/// Accept both `Entity(T)` and `AnyEntity` in the calls that take `anytype`.
+fn asAny(e: anytype) AnyEntity {
+    const E = @TypeOf(e);
+    if (comptime @hasDecl(E, "any")) return e.any();
+    return e;
+}
+
+fn sameEntity(a: AnyEntity, b: AnyEntity) bool {
+    return a.index == b.index and a.generation == b.generation and a.type_hash == b.type_hash;
+}
+
+fn removeSubscriber(slot: *Slot, e: AnyEntity) void {
+    var i: usize = 0;
+    while (i < slot.subscribers.items.len) {
+        if (sameEntity(slot.subscribers.items[i], e)) {
+            _ = slot.subscribers.swapRemove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Whether `T` has the `deinit(gpa)` method the store calls on release. `@hasDecl` needs a container type.
+fn hasDeinit(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(T, "deinit"),
+        else => false,
+    };
+}
+
+/// A type-erased destructor for values of type `T`, allocated by `create`.
+fn destroyFor(comptime T: type) *const fn (ptr: *anyopaque, gpa: std.mem.Allocator) void {
+    return struct {
+        fn destroy(ptr: *anyopaque, gpa: std.mem.Allocator) void {
+            const value: *T = @ptrCast(@alignCast(ptr));
+            if (comptime hasDeinit(T)) value.deinit(gpa);
+            gpa.destroy(value);
+        }
+    }.destroy;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Tests: the specification.
@@ -135,7 +292,7 @@ const Counter = struct { n: i32 };
 const Owned = struct {
     buf: []u8,
     freed: *bool,
-    fn deinit(o: *Owned, gpa: std.mem.Allocator) void {
+    pub fn deinit(o: *Owned, gpa: std.mem.Allocator) void {
         gpa.free(o.buf);
         o.freed.* = true;
     }

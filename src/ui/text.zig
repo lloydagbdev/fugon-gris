@@ -32,21 +32,137 @@ pub const Line = struct {
 
 /// Appends the lines of `s` to `out`.
 pub fn wrap(gpa: std.mem.Allocator, m: Measurer, s: []const u8, max_width: ?f32, out: *std.ArrayList(Line)) !void {
-    _ = gpa;
-    _ = m;
-    _ = s;
-    _ = max_width;
-    _ = out;
-    @panic("TODO");
+    var seg_start: usize = 0;
+    while (true) {
+        const newline = std.mem.indexOfScalarPos(u8, s, seg_start, '\n');
+        const seg_end = newline orelse s.len;
+        try wrapSegment(gpa, m, s, seg_start, seg_end, max_width, out);
+        // A trailing '\n' leaves an empty segment after it, which becomes an empty line; `indexOfScalarPos`
+        // returns null for it and the loop ends after that segment.
+        if (newline == null) break;
+        seg_start = seg_end + 1;
+    }
+}
+
+/// Appends the lines of `s[start..end]`, a run without `\n`.
+fn wrapSegment(
+    gpa: std.mem.Allocator,
+    m: Measurer,
+    s: []const u8,
+    start: usize,
+    end: usize,
+    max_width: ?f32,
+    out: *std.ArrayList(Line),
+) !void {
+    if (start == end) return appendLine(gpa, m, s, out, start, start);
+
+    const max = max_width orelse return appendLine(gpa, m, s, out, start, end);
+
+    // The current line holds the words in `s[line_start..last_end]`; `scan` is where the next word search
+    // begins and `has_word` says whether a word already fits on the line (`last_end > line_start`).
+    var line_start = start;
+    var last_end = start;
+    var scan = start;
+    var has_word = false;
+    // A segment of only spaces still yields one (empty) line, but trailing spaces after a word do not
+    // add a line of their own.
+    var emitted = false;
+
+    while (true) {
+        var word_start = scan;
+        while (word_start < end and s[word_start] == ' ') word_start += 1;
+        if (word_start == end) {
+            // Only spaces are left: they belong to no line.
+            if (has_word) return appendLine(gpa, m, s, out, line_start, last_end);
+            if (!emitted) return appendLine(gpa, m, s, out, line_start, line_start);
+            return;
+        }
+        var word_end = word_start;
+        while (word_end < end and s[word_end] != ' ') word_end += 1;
+
+        // Include the spaces before the word, as they are not at a break.
+        if (fits(m, s[line_start..word_end], max)) {
+            last_end = word_end;
+            has_word = true;
+            scan = word_end;
+            if (word_end == end) return appendLine(gpa, m, s, out, line_start, word_end);
+            continue;
+        }
+
+        if (has_word) {
+            // Break before this word: the space and the run of spaces after it belong to no line.
+            try appendLine(gpa, m, s, out, line_start, last_end);
+            emitted = true;
+            var next = last_end;
+            while (next < end and s[next] == ' ') next += 1;
+            if (next == end) return;
+            line_start = next;
+            last_end = next;
+            scan = next;
+            has_word = false;
+            continue;
+        }
+
+        // The word does not fit on an empty line: split it between codepoints, always taking at least one
+        // so wrapping makes progress even when `max` is smaller than one character.
+        var piece_end = line_start;
+        var count: usize = 0;
+        while (piece_end < word_end) {
+            const next = @min(piece_end + codepointLen(s, piece_end), end);
+            if (count > 0 and !fits(m, s[line_start..next], max)) break;
+            piece_end = next;
+            count += 1;
+        }
+        try appendLine(gpa, m, s, out, line_start, piece_end);
+        emitted = true;
+        line_start = piece_end;
+        last_end = piece_end;
+        scan = piece_end;
+        has_word = false;
+        if (piece_end == end) return;
+    }
+}
+
+fn appendLine(
+    gpa: std.mem.Allocator,
+    m: Measurer,
+    s: []const u8,
+    out: *std.ArrayList(Line),
+    start: usize,
+    end: usize,
+) !void {
+    try out.append(gpa, .{ .start = start, .end = end, .width = safeMeasure(m, s[start..end]) });
+}
+
+/// The length of the codepoint (or of the one invalid byte) at `s[i]`, never past the end.
+fn codepointLen(s: []const u8, i: usize) usize {
+    const len = std.unicode.utf8ByteSequenceLength(s[i]) catch return 1;
+    if (i + len <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + len])) return len;
+    return 1;
+}
+
+/// A font may report a negative or non-finite width for odd input; lines keep a finite, non-negative width.
+fn safeMeasure(m: Measurer, s: []const u8) f32 {
+    const w = m.measure(s);
+    if (!std.math.isFinite(w) or w < 0) return 0;
+    return w;
+}
+
+fn fits(m: Measurer, s: []const u8, max_width: f32) bool {
+    return safeMeasure(m, s) <= max_width;
 }
 
 pub const Extent = struct { w: f32, h: f32 };
 
 /// The widest line, and `lines.len * line_height`.
 pub fn extent(lines: []const Line, line_height: f32) Extent {
-    _ = lines;
-    _ = line_height;
-    @panic("TODO");
+    var w: f32 = 0;
+    for (lines) |line| {
+        const width = if (std.math.isFinite(line.width) and line.width > 0) line.width else 0;
+        if (width > w) w = width;
+    }
+    const h = @as(f32, @floatFromInt(lines.len)) * line_height;
+    return .{ .w = w, .h = if (std.math.isFinite(h)) h else 0 };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
