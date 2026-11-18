@@ -89,11 +89,14 @@ Shaping, bidi, ligatures (same limit as gris), a web view, accessibility tree (d
 ## Status (2026-11-18)
 
 Done and tested (`zig build test-ui`): style, flexbox layout with fit-content, text wrapping, entity store with dirty tracking, hit-testing and
-focus/click/drag/scroll state, the element builders, scroll state, painting through a `Painter`, and the frame loop `Core` / `App.run`.
+focus/click/drag/scroll state, the element builders, scroll state, painting through a `Painter`, the frame loop `Core` / `App.run`, and the
+`widgets` module: `button`, `checkbox` and `input` (with the pure `TextField` model: codepoint cursors, selection, backspace/delete, arrows
+and ctrl+a, and a caret drawn only while the input has focus). Focus is exposed to a render as `Cx.focused_key` / `cx.isFocused(key)`, read
+from the focused node of the previous build. `examples/ui_demo.zig` shows a checkbox and an input next to the counter.
 Try it: `zig build run-ui-demo` (`examples/ui_demo.zig`).
 
 Known limits and next steps:
-- Widgets (checkbox, text input, tooltip, virtualized list) are not written; the demo builds a button and a card as plain functions.
+- Widgets still missing: tooltip and virtualized list; multi-line input, mouse selection and clipboard are not implemented.
 - Auto-width items in a row do not shrink below their max-content when it fits (no min-content measure), so two long texts side by side overflow.
 - Images, icons, shadows, per-corner radii, animation helpers, pointer cursors per element, clipboard and IME wiring.
 - `App.run` is only exercised by the demo (it needs a window and a GPU).

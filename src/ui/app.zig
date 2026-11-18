@@ -263,6 +263,8 @@ pub const Core = struct {
 
     /// Steps 4 and 5: resets the arena, runs `render`, lays the tree out. Returns `render`'s wake request.
     fn rebuild(c: *Core, bounds: Rect, now_ms: u64) !?f64 {
+        // Focus holds a node of the build the events were routed against: read its key before the arena reset.
+        const focused_key = c.focusedElementKey();
         _ = c.arena.reset(.retain_capacity);
         var ctx = element.Ctx.init(c.arena.allocator(), c.text_spec);
         var cx = Cx{
@@ -271,6 +273,7 @@ pub const Core = struct {
             .bounds = bounds,
             .scale = c.scale,
             .now_ms = now_ms,
+            .focused_key = focused_key,
         };
         const root = c.root.render(c.root.ctx, &cx);
         c.built.build(root, .{ .w = bounds.w, .h = bounds.h }, &c.scroll) catch |err| {
@@ -282,6 +285,16 @@ pub const Core = struct {
         c.has_built = true;
         c.store.cleanAll();
         return cx.wake_after;
+    }
+
+    /// The key of the element that holds focus in the current build, for the render about to replace it (null when nothing
+    /// is focused, or the focused node is unknown or has no key).
+    fn focusedElementKey(c: *const Core) ?[]const u8 {
+        const id = c.hit_state.focused orelse return null;
+        const node: usize = @backingInt(id);
+        const elements = c.built.elements.items;
+        if (node >= elements.len) return null;
+        return elements[node].key;
     }
 
     /// Whether hover moving to or from `id` can change what is drawn: `id` or an ancestor of it has a hover or

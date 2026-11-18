@@ -25,15 +25,28 @@ pub var theme: Theme = .{};
 
 /// A filled, rounded, centred label with hover and pressed looks; `f(ptr, interaction)` runs on click.
 pub fn button(cx: *Cx, label: []const u8, comptime T: type, ptr: *T, comptime f: fn (*T, hit.Interaction) void) *Element {
-    _ = .{ cx, label, ptr, f };
-    @panic("TODO");
+    return cx.div().px(14).py(8).bg(theme.accent).rounded(6).itemsCenter()
+        .hover(.{ .bg = theme.accent_hover })
+        .active(.{ .bg = theme.accent_active })
+        .onClick(T, ptr, f)
+        .child(cx.text(label).textColor(theme.text));
+}
+
+/// Flips `b`: the checkbox's click handler.
+fn toggle(b: *bool, _: hit.Interaction) void {
+    b.* = !b.*;
 }
 
 /// A box and a label in a row. Clicking the box or the label flips `checked.*`. The box is an element with key "box": it has one
 /// child (the check mark) when checked and none when not.
 pub fn checkbox(cx: *Cx, label: []const u8, checked: *bool) *Element {
-    _ = .{ cx, label, checked };
-    @panic("TODO");
+    const box = cx.div().size(16, 16).border(1, theme.border).rounded(3)
+        .flexRow().itemsCenter().justify(.center).withKey("box");
+    if (checked.*) _ = box.child(cx.div().size(8, 8).bg(theme.accent).rounded(2));
+    return cx.div().flexRow().itemsCenter().gap(8).textColor(theme.text)
+        .onClick(bool, checked, toggle)
+        .child(box)
+        .child(cx.text(label));
 }
 
 /// A single-line text input showing `field`, keyed `key`. Click focuses it; while focused, text events insert, keys go to
@@ -41,8 +54,50 @@ pub fn checkbox(cx: *Cx, label: []const u8, checked: *bool) *Element {
 /// behind the selected text. The text is drawn as up to three text leaves in a row (before, selected, after the cursor): no
 /// measuring is needed. Nothing is drawn for an empty field except the caret (when focused) and the box.
 pub fn input(cx: *Cx, field: *TextField, key: []const u8) *Element {
-    _ = .{ cx, field, key };
-    @panic("TODO");
+    const focused = cx.isFocused(key);
+    const outer = cx.div().px(8).py(4).bg(theme.surface).rounded(4)
+        .border(1, if (focused) theme.accent else theme.border)
+        .textColor(theme.text)
+        .withKey(key)
+        .onText(TextField, field, onText)
+        .onKey(TextField, field, onKey);
+
+    // The split a render can make without measuring: everything before the selection, the selection, everything after.
+    const s = field.text();
+    const sel = field.selection();
+    const before = s[0..sel.start];
+    const selected = s[sel.start..sel.end];
+    const after = s[sel.end..];
+
+    const row = cx.div().flexRow().itemsCenter();
+    if (before.len > 0) _ = row.child(cx.text(before));
+    // The cursor is one end of the selection; show the caret there.
+    if (focused and field.cursor == sel.start) _ = row.child(caret(cx));
+    if (selected.len > 0) _ = row.child(cx.text(selected).bg(theme.selection));
+    if (focused and field.cursor != sel.start) _ = row.child(caret(cx));
+    if (after.len > 0) _ = row.child(cx.text(after));
+    return outer.child(row);
+}
+
+/// The insertion point: a thin, line-high bar.
+fn caret(cx: *Cx) *Element {
+    return cx.div().w(2).h(cx.ui.default_text.line_height).bg(theme.text).noShrink().withKey("caret");
+}
+
+/// Text events type into the field; an allocation failure drops the codepoint (`input` cannot report it).
+fn onText(field: *TextField, it: hit.Interaction) void {
+    switch (it) {
+        .text => |t| _ = field.insert(t.codepoint) catch false,
+        else => {},
+    }
+}
+
+/// Keys go to the model, which consumes the ones it knows.
+fn onKey(field: *TextField, it: hit.Interaction) void {
+    switch (it) {
+        .key => |k| _ = field.handleKey(k.key, k.mods, k.action),
+        else => {},
+    }
 }
 
 pub const Move = enum { left, right, home, end };
@@ -67,48 +122,162 @@ pub const TextField = struct {
     }
     /// Replaces everything with `s`; the cursor goes to the end, no selection.
     pub fn setText(f: *TextField, s: []const u8) !void {
-        _ = .{ f, s };
-        @panic("TODO");
+        f.buf.clearRetainingCapacity();
+        try f.buf.appendSlice(f.gpa, s);
+        f.cursor = f.buf.items.len;
+        f.anchor = f.cursor;
     }
     pub const Range = struct { start: usize, end: usize };
     /// The selected bytes, `start == end` when there is none.
     pub fn selection(f: *const TextField) Range {
-        _ = f;
-        @panic("TODO");
+        const a = startAt(f.buf.items, f.cursor);
+        const b = startAt(f.buf.items, f.anchor);
+        return .{ .start = @min(a, b), .end = @max(a, b) };
     }
     /// Inserts `cp` at the cursor, replacing the selection. Surrogates, values above 0x10FFFF and control characters (below
     /// 0x20, and 0x7F) are ignored: returns false and changes nothing.
     pub fn insert(f: *TextField, cp: u21) !bool {
-        _ = .{ f, cp };
-        @panic("TODO");
+        if (!insertable(cp)) return false;
+        f.normalize();
+        const sel = f.selection();
+        if (sel.start != sel.end) {
+            removeRange(f, sel.start, sel.end);
+            f.cursor = sel.start;
+            f.anchor = sel.start;
+        }
+        var bytes: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &bytes) catch return false;
+        try f.buf.insertSlice(f.gpa, f.cursor, bytes[0..n]);
+        f.cursor += n;
+        f.anchor = f.cursor;
+        return true;
     }
     /// Deletes the selection, or the codepoint before the cursor. Returns whether anything changed.
     pub fn backspace(f: *TextField) bool {
-        _ = f;
-        @panic("TODO");
+        f.normalize();
+        const sel = f.selection();
+        if (sel.start != sel.end) return f.removeSelection(sel);
+        if (f.cursor == 0) return false;
+        const from = prevStart(f.buf.items, f.cursor);
+        removeRange(f, from, f.cursor);
+        f.cursor = from;
+        f.anchor = from;
+        return true;
     }
     /// Deletes the selection, or the codepoint after the cursor. Returns whether anything changed.
     pub fn delete(f: *TextField) bool {
-        _ = f;
-        @panic("TODO");
+        f.normalize();
+        const sel = f.selection();
+        if (sel.start != sel.end) return f.removeSelection(sel);
+        if (f.cursor >= f.buf.items.len) return false;
+        const to = nextStart(f.buf.items, f.cursor);
+        removeRange(f, f.cursor, to);
+        f.anchor = f.cursor;
+        return true;
     }
     /// Moves the cursor. With `extend` the anchor stays (the selection grows); without, the anchor follows. Without `extend`,
     /// left/right over a selection collapse it to its start/end instead of moving.
     pub fn move(f: *TextField, m: Move, extend: bool) void {
-        _ = .{ f, m, extend };
-        @panic("TODO");
+        f.normalize();
+        const s = f.buf.items;
+        const sel = f.selection();
+        if (!extend and sel.start != sel.end) {
+            f.cursor = switch (m) {
+                .left => sel.start,
+                .right => sel.end,
+                .home => 0,
+                .end => s.len,
+            };
+            f.anchor = f.cursor;
+            return;
+        }
+        f.cursor = switch (m) {
+            .left => if (f.cursor > 0) prevStart(s, f.cursor) else 0,
+            .right => if (f.cursor < s.len) nextStart(s, f.cursor) else s.len,
+            .home => 0,
+            .end => s.len,
+        };
+        if (!extend) f.anchor = f.cursor;
     }
     pub fn selectAll(f: *TextField) void {
-        _ = f;
-        @panic("TODO");
+        f.normalize();
+        f.cursor = f.buf.items.len;
+        f.anchor = 0;
     }
     /// Key presses (and repeats) the input understands: left, right, home, end (shift extends), backspace, delete, and ctrl+a
     /// (select all). Everything else, and every release, is not consumed. Returns whether the key was consumed.
     pub fn handleKey(f: *TextField, key: gris.Key, mods: gris.Mods, action: gris.Action) bool {
-        _ = .{ f, key, mods, action };
-        @panic("TODO");
+        if (action == .release) return false;
+        switch (key) {
+            .left => f.move(.left, mods.shift),
+            .right => f.move(.right, mods.shift),
+            .home => f.move(.home, mods.shift),
+            .end => f.move(.end, mods.shift),
+            .backspace => _ = f.backspace(),
+            .delete => _ = f.delete(),
+            .a => {
+                if (!mods.ctrl) return false;
+                f.selectAll();
+            },
+            else => return false,
+        }
+        return true;
+    }
+
+    /// Clamps `cursor` and `anchor` into the buffer and back onto codepoint starts (they are public).
+    fn normalize(f: *TextField) void {
+        f.cursor = startAt(f.buf.items, f.cursor);
+        f.anchor = startAt(f.buf.items, f.anchor);
+    }
+    /// Deletes `sel`, then leaves the cursor there. True when `sel` was not empty.
+    fn removeSelection(f: *TextField, sel: Range) bool {
+        if (sel.start == sel.end) return false;
+        removeRange(f, sel.start, sel.end);
+        f.cursor = sel.start;
+        f.anchor = sel.start;
+        return true;
     }
 };
+
+/// A byte that starts a codepoint: not a UTF-8 continuation byte (`10xxxxxx`). Invalid bytes count as starts.
+fn startsCodepoint(b: u8) bool {
+    return b & 0xC0 != 0x80;
+}
+
+/// The start of the codepoint at or before `i`: `i` clamped to the buffer, then stepped back over continuation bytes.
+fn startAt(s: []const u8, i: usize) usize {
+    var j = @min(i, s.len);
+    while (j > 0 and j < s.len and !startsCodepoint(s[j])) j -= 1;
+    return j;
+}
+
+/// The start of the codepoint before the codepoint starting at `i` (`i > 0`).
+fn prevStart(s: []const u8, i: usize) usize {
+    return startAt(s, i - 1);
+}
+
+/// The start of the codepoint after the one starting at `i` (`i < s.len`): step over its continuation bytes.
+fn nextStart(s: []const u8, i: usize) usize {
+    var j = i + 1;
+    while (j < s.len and !startsCodepoint(s[j])) j += 1;
+    return j;
+}
+
+/// Removes `start..end` from the buffer in place.
+fn removeRange(f: *TextField, start: usize, end: usize) void {
+    const len = f.buf.items.len;
+    if (start >= end or end > len) return;
+    const keep = len - (end - start);
+    std.mem.copyForwards(u8, f.buf.items[start..keep], f.buf.items[end..len]);
+    f.buf.shrinkRetainingCapacity(keep);
+}
+
+/// Whether `insert` accepts `cp`: no controls, no surrogates, nothing above the Unicode range.
+fn insertable(cp: u21) bool {
+    if (cp > 0x10FFFF) return false;
+    if (cp >= 0xD800 and cp <= 0xDFFF) return false;
+    return cp >= 0x20 and cp != 0x7F;
+}
 
 // ---------------------------------------------------------------- tests
 
@@ -194,7 +363,7 @@ test "shift extends the selection; typing replaces it" {
     try testing.expectEqual(@as(usize, 3), f.selection().start);
     try testing.expectEqual(@as(usize, 5), f.selection().end);
     try testing.expect(try f.insert('y'));
-    try testing.expectEqualStrings("helly", f.text());
+    try testing.expectEqualStrings("hely", f.text());
     try testing.expectEqual(f.cursor, f.anchor);
 }
 

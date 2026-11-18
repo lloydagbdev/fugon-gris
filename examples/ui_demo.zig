@@ -11,6 +11,8 @@ const text_dim = ui.Color.rgb(150, 155, 170);
 const Demo = struct {
     count: i32 = 0,
     clicks: u32 = 0,
+    checked: bool = false,
+    name: ui.widgets.TextField,
 
     fn inc(d: *Demo, _: ui.hit.Interaction) void {
         d.count += 1;
@@ -49,11 +51,16 @@ const Demo = struct {
                 .child(button(cx, "-").onClick(Demo, d, dec))
                 .child(cx.print("count: {d}  (clicks: {d})", .{ d.count, d.clicks }))
                 .child(button(cx, "+").onClick(Demo, d, inc)))
+            .child(cx.div().gap(12).itemsCenter()
+                .child(ui.widgets.checkbox(cx, "option", &d.checked))
+                .child(ui.widgets.input(cx, &d.name, "name").w(220))
+                .child(cx.print("checked: {}  name: {s}", .{ d.checked, d.name.text() })))
             .child(cx.div().gap(24).itemsStart().child(list).child(cards));
     }
 };
 
 pub fn main(init: std.process.Init) !void {
-    var demo: Demo = .{};
+    var demo: Demo = .{ .name = ui.widgets.TextField.init(init.gpa) };
+    defer demo.name.deinit();
     try ui.app.App.run(init.gpa, init.io, .{ .title = "ui demo", .font_family = "monospace", .font_size = 16 }, ui.app.Root.of(Demo, &demo, Demo.render));
 }
