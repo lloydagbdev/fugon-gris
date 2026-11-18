@@ -3,8 +3,12 @@
 //! Not part of gris's stable interface and not used by fugon, which depends only on the `gris` module. It may change at any time.
 pub const style = @import("style.zig");
 pub const layout = @import("layout.zig");
+pub const text = @import("text.zig");
+pub const entity = @import("entity.zig");
 
 test {
     _ = style;
     _ = layout;
+    _ = text;
+    _ = entity;
 }
