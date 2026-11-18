@@ -6,6 +6,8 @@ pub const layout = @import("layout.zig");
 pub const text = @import("text.zig");
 pub const entity = @import("entity.zig");
 pub const hit = @import("hit.zig");
+pub const element = @import("element.zig");
+pub const paint = @import("paint.zig");
 
 test {
     _ = style;
@@ -13,4 +15,6 @@ test {
     _ = text;
     _ = entity;
     _ = hit;
+    _ = element;
+    _ = paint;
 }
