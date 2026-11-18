@@ -90,13 +90,17 @@ Shaping, bidi, ligatures (same limit as gris), a web view, accessibility tree (d
 
 Done and tested (`zig build test-ui`): style, flexbox layout with fit-content, text wrapping, entity store with dirty tracking, hit-testing and
 focus/click/drag/scroll state, the element builders, scroll state, painting through a `Painter`, the frame loop `Core` / `App.run`, and the
-`widgets` module: `button`, `checkbox` and `input` (with the pure `TextField` model: codepoint cursors, selection, backspace/delete, arrows
-and ctrl+a, and a caret drawn only while the input has focus). Focus is exposed to a render as `Cx.focused_key` / `cx.isFocused(key)`, read
-from the focused node of the previous build. `examples/ui_demo.zig` shows a checkbox and an input next to the counter.
+`widgets` module: `button`, `checkbox`, `input` (with the pure `TextField` model: codepoint cursors, selection, backspace/delete, arrows
+and ctrl+a, and a caret drawn only while the input has focus) and `virtualList` (a scroll view of any row count that builds only the
+visible rows plus overscan; `visibleRange` is the pure calculation). Focus is exposed to a render as `Cx.focused_key` / `cx.isFocused(key)`,
+read from the focused node of the previous build, and the scroll offset of a view as `cx.scrollOffset(key)`, so a render can choose what
+to build from it. After each rebuild `Core` clamps every stored scroll offset to its view's new content (`contentSize - viewport`), so a
+list that shrinks cannot leave the view scrolled past its end. `examples/ui_demo.zig` shows a checkbox, an input and a 100000-row
+virtualized list next to the counter.
 Try it: `zig build run-ui-demo` (`examples/ui_demo.zig`).
 
 Known limits and next steps:
-- Widgets still missing: tooltip and virtualized list; multi-line input, mouse selection and clipboard are not implemented.
+- Widgets still missing: tooltip; multi-line input, mouse selection and clipboard are not implemented.
 - Min-content: an auto-width row item shrinks down to its longest unbreakable run (`Tree.minContentWidth`, asked of a leaf's measure as `measure(ctx, 0)`), so long texts side by side wrap. Items still do not break a word.
 - Images, icons, shadows, per-corner radii, animation helpers, pointer cursors per element, clipboard and IME wiring.
 - `App.run` itself is only exercised by the demo (it needs a window); `Core` plus painting through a real `Gpu` is covered by a headless pixel test.
@@ -107,11 +111,10 @@ Known limits and next steps:
 
 ## Next steps, in the order I would take them (not started)
 
-1. Virtualized list (long lists are the first thing prototypes hit): needs the scroll offset and the viewport in the render, and layout of only the visible rows.
-2. Images and icons (gris needs texture drawing first, additive), then box shadows and per-corner radii (`RectStyle` fields with defaults).
-3. Per-element mouse cursors, clipboard, mouse selection and IME in `input`; a multi-line input after that.
-4. Tooltip (an absolute element shown after a hover delay: `cx.requestFrameAfter` already exists for the timer).
-5. Animation helpers on top of `requestFrameAfter`.
-6. A decision on `AGENTS.md`: it exists untracked in the primary gris checkout (`main`) and in this branch, so merging `claude/ui` into `main` needs that copy removed or committed first.
+1. Images and icons (gris needs texture drawing first, additive), then box shadows and per-corner radii (`RectStyle` fields with defaults).
+2. Per-element mouse cursors, clipboard, mouse selection and IME in `input`; a multi-line input after that.
+3. Tooltip (an absolute element shown after a hover delay: `cx.requestFrameAfter` already exists for the timer).
+4. Animation helpers on top of `requestFrameAfter`.
+5. A decision on `AGENTS.md`: it exists untracked in the primary gris checkout (`main`) and in this branch, so merging `claude/ui` into `main` needs that copy removed or committed first.
 
 Working method for every unit: skeleton and tests first (seen failing), an OpenCode run in its own worktree, then validate the diff and the tests in Debug, ReleaseSafe and ReleaseFast, plus `zig build test` for gris, before merging.

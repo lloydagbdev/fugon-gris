@@ -487,9 +487,10 @@ pub const Built = struct {
 
     /// Lays out `root` in `available`, filling the tree, the scene (rectangles shifted by each ancestor's scroll offset from `scroll`,
     /// flags from the elements: clickable when it has a click or press handler, scrollable for `.scroll`, focusable, clip for `.hidden`/`.scroll`,
-    /// block), the wrapped lines and the inherited text colours. Replaces what the previous call built. `ctx.oom` makes it fail
+    /// block), the wrapped lines and the inherited text colours. Stored scroll offsets are clamped to the new content, so a view
+    /// whose content shrank is not left scrolled past its end. Replaces what the previous call built. `ctx.oom` makes it fail
     /// with `error.OutOfMemory`.
-    pub fn build(b: *Built, root: *Element, available: layout.Size, scroll: *const ScrollState) !void {
+    pub fn build(b: *Built, root: *Element, available: layout.Size, scroll: *ScrollState) !void {
         b.clear();
         // Any failure leaves the `Built` empty rather than half built; `clear` never allocates.
         errdefer b.clear();
@@ -502,11 +503,28 @@ pub const Built = struct {
         // Layout first: node ids equal the indexes the passes above and below use.
         try b.tree.compute(@fromBackingInt(0), available);
 
+        // The content sizes (and so how far each scroll view may scroll) are only known now.
+        try b.clampScroll(scroll);
+
         var next: usize = 0;
         try b.addScene(root, &next, null, .{ .x = 0, .y = 0 });
 
         next = 0;
         try b.rewrap(root, &next, null);
+    }
+
+    /// Clamps every stored scroll offset to what its view can show at the size just laid out (`contentSize - viewport`, never
+    /// negative) and refreshes the offset each scroll view shifts its children by. Only offsets that were already stored are
+    /// touched (so nothing is allocated); an unscrolled view stays out of `ScrollState`.
+    fn clampScroll(b: *Built, scroll: *ScrollState) !void {
+        for (b.elements.items, 0..) |e, node| {
+            if (e.overflow != .scroll) continue;
+            const key = e.key orelse continue;
+            if (scroll.offsets.getPtr(key) == null) continue;
+            const view = b.rect(node);
+            try scroll.scrollBy(key, .{ .x = 0, .y = 0 }, b.contentSize(node), .{ .w = view.w, .h = view.h });
+            b.scroll.items[node] = childScroll(e, scroll);
+        }
     }
 
     /// Pre-order pass 1: one layout node and one entry per list for `e`, then its children.

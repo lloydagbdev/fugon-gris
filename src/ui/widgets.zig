@@ -117,8 +117,63 @@ pub const RowRange = struct { first: usize, end: usize };
 /// `count` rows allow). `first..end` covers every row that intersects the viewport, plus `overscan` on each side, clipped to
 /// `0..count`. Never more than `ceil(height / row_height) + 1 + 2 * overscan` rows; empty when `count` is 0.
 pub fn visibleRange(o: ListOptions, offset: f32) RowRange {
-    _ = .{ o, offset };
-    @panic("TODO");
+    if (o.count == 0) return .{ .first = 0, .end = 0 };
+    const rh = rowHeight(o.row_height);
+    const height = listHeight(o.height);
+    const count_f: f32 = @floatFromInt(o.count);
+    // Content may be infinite (a huge count times a huge row height); clamping still has to stay finite.
+    const content = count_f * rh;
+    const max_off: f32 = if (std.math.isFinite(content)) @max(content - height, 0) else std.math.inf(f32);
+    const eff: f32 = if (std.math.isNan(offset)) 0 else std.math.clamp(offset, 0, max_off);
+    const last_index_f: f32 = @max(count_f - 1, 0);
+
+    // Rows that touch the viewport: floor(off / rh) to ceil((off + height) / rh) - 1. With a zero-height viewport no row
+    // touches it, but the row at the offset is still built (there is nowhere else to look).
+    var first_vis = @floor(eff / rh);
+    if (!(first_vis > 0)) first_vis = 0; // also NaN
+    first_vis = @min(first_vis, last_index_f);
+    var last_vis = @ceil((eff + height) / rh) - 1;
+    if (!(last_vis > first_vis)) last_vis = first_vis;
+    last_vis = @min(last_vis, last_index_f);
+    const first_row = indexFromFloat(first_vis, o.count - 1);
+    const last_row = indexFromFloat(last_vis, o.count - 1);
+
+    // Overscan, clipped to 0..count without ever overflowing (the last_row is at most count - 1).
+    const os = o.overscan;
+    const first = if (os >= first_row) 0 else first_row - os;
+    const after = last_row + 1; // <= count
+    const end = if (os >= o.count - after) o.count else after + os;
+    return .{ .first = first, .end = end };
+}
+
+/// `v` as a row index no larger than `limit`: NaN and negatives count as 0, anything past the limit as the limit. Safe for
+/// any float, including ones too large for `usize`.
+fn indexFromFloat(v: f32, limit: usize) usize {
+    if (!(v > 0)) return 0;
+    // For a huge `limit` this rounds up to 2^64, where every `v` that is `usize`-sized compares smaller.
+    const lim: f32 = @floatFromInt(limit);
+    if (v >= lim) return limit;
+    return @intFromFloat(v);
+}
+
+/// `o.row_height` with the documented default: anything below 1 or not finite counts as 1.
+fn rowHeight(v: f32) f32 {
+    if (!std.math.isFinite(v) or v < 1) return 1;
+    return v;
+}
+
+/// `o.height` with the documented default: not finite or negative counts as 0.
+fn listHeight(v: f32) f32 {
+    if (!std.math.isFinite(v) or v < 0) return 0;
+    return v;
+}
+
+/// The height of a spacer for `rows` rows, saturating at the largest size layout deals with (see `layout.max_size`), so a
+/// huge count cannot hand layout an infinity.
+fn spacerHeight(rows: usize, rh: f32) f32 {
+    const total = @as(f32, @floatFromInt(rows)) * rh;
+    if (!(total > 0)) return 0; // also NaN
+    return @min(total, 1e7);
 }
 
 /// A scroll view of `o.count` rows of `o.row_height` that builds only the visible rows. `rowFn(ptr, cx, index)` makes the
@@ -127,8 +182,17 @@ pub fn visibleRange(o: ListOptions, offset: f32) RowRange {
 /// rows, a spacer for the rows below, so the content is `count * row_height` tall and the scrollbar maths of the frame loop
 /// work unchanged. The row wrappers have no key.
 pub fn virtualList(cx: *Cx, key: []const u8, o: ListOptions, comptime T: type, ptr: *T, comptime rowFn: fn (*T, *Cx, usize) *Element) *Element {
-    _ = .{ cx, key, o, ptr, rowFn };
-    @panic("TODO");
+    const rh = rowHeight(o.row_height);
+    const list = cx.div().flexCol().h(listHeight(o.height)).scrollable().withKey(key);
+    const range = visibleRange(o, cx.scrollOffset(key).y);
+    const above = spacerHeight(range.first, rh);
+    if (above > 0) _ = list.child(cx.div().h(above).noShrink());
+    for (range.first..range.end) |i| {
+        _ = list.child(cx.div().h(rh).noShrink().child(rowFn(ptr, cx, i)));
+    }
+    const below = spacerHeight(o.count - range.end, rh);
+    if (below > 0) _ = list.child(cx.div().h(below).noShrink());
+    return list;
 }
 
 pub const Move = enum { left, right, home, end };

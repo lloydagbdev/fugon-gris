@@ -286,6 +286,7 @@ pub const Core = struct {
             .scale = c.scale,
             .now_ms = now_ms,
             .focused_key = focused_key,
+            .scroll = &c.scroll,
         };
         const root = c.root.render(c.root.ctx, &cx);
         c.built.build(root, .{ .w = bounds.w, .h = bounds.h }, &c.scroll) catch |err| {
