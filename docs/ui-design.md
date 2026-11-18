@@ -1,0 +1,69 @@
+# ui: a GPUI-style framework on top of gris (design, draft)
+
+> **EXPERIMENTAL.** Nothing here is stable. Fugon depends on the flat `gris` module only; agents working on fugon must stick to the
+> current gris interface and never use `ui`.
+
+Goal: fast prototyping of desktop apps in Zig, with the shape of GPUI: a per-frame element tree, flexbox layout, chained style
+builders, typed state, framework-owned hit-testing and focus. `ui` is a second module of this repository (`b.dependency("gris").module("ui")`).
+`ui` imports `gris`; `gris` never imports `ui`. The flat `gris` module (`src/root.zig`) is not changed in behaviour: only additive
+changes, so the pinned dependency in fugon is unaffected.
+
+## Decisions (made with the developer, 2026-11-18)
+
+- Paradigm: GPUI-like. Not immediate mode, not Elm.
+- Location: `src/ui/` in this repo, module `ui`, tests with `zig build test`.
+- Milestone 1: core + basic widgets + a runnable demo. Text input, images, animation and virtualized lists come after.
+
+## Model
+
+1. **App** owns the window, the `Gpu`, `Fonts`, the entity store and the frame loop (`while (window.nextFrame())`). It requests
+   frames only when something changed (state notified, animation, hover change): idle stays at 0% CPU like gris.
+2. **State**: typed `Entity(T)` handles into an app-owned store. `cx.notify()` marks an entity dirty and requests a frame.
+   Views are entities with `fn render(self: *T, cx: *Cx) Element`.
+3. **Elements** are built every frame in a frame arena (cheap, no diffing): `div()`, `text("..")`, `.child(..)`, `.children(..)`.
+   A tree is plain data: layout, then paint, then hit-test run on it.
+4. **Style** is a struct plus chained builders on every element: `.w(px(200)).h_full().flex_row().gap(8).p(12).bg(c).rounded(6).border(1, c)`.
+   Hover/active/focus variants: `.hover(.{ .bg = c })`.
+5. **Layout**: flexbox (direction, grow/shrink/basis, wrap, align/justify, gap, padding, margin, min/max, absolute position),
+   written in Zig, pure (no window, no GPU), tested headless. Text measures through a `Measurer` interface so tests use a fake.
+6. **Events**: gris `Event`s are routed by the framework: mouse down/up/click, move/enter/leave (hover), scroll, key to the
+   focused element, `on_click(fn)`, `on_key`, `on_scroll`. Handlers get `(*State, Event, *Cx)`; no global callbacks.
+7. **Focus and keyboard**: focus handles, tab order, key contexts (actions bound to key chords, as GPUI actions), IME via `setImeRect`.
+8. **Painting**: elements paint through `gris.Canvas` (rect, rounded rect, border, clip, text). Scroll containers clip and translate.
+
+## Layers (each testable on its own)
+
+```
+src/ui/geom_style.zig   Style, Length, Color helpers, theme tokens           (pure)
+src/ui/layout.zig       flexbox solver over a node tree + Measurer           (pure)
+src/ui/element.zig      Element tree, builders, arena                        (pure)
+src/ui/hit.zig         hit-testing, hover/active/focus state machine         (pure)
+src/ui/paint.zig        tree -> gris.Canvas calls (behind a Painter interface so tests record the calls)
+src/ui/app.zig          App, Window handle, Cx, entities, frame loop, dirty tracking
+src/ui/widgets/         button, label, checkbox, scroll view, list, tooltip, then text input
+src/ui/root.zig         public interface
+examples/ui_demo.zig    runnable prototype
+```
+
+Everything except `app.zig` and the real `Painter` needs no window, so the tests run in CI without a GPU. `app.zig` is tested with
+gris's headless window and `Window.inject`.
+
+## What gris lacks that ui needs (additive only)
+
+- Image/texture drawing and icons (milestone 2; milestone 1 draws shapes and text).
+- Box shadow (a blurred rounded rect) and per-corner radii: later, as `RectStyle` fields with defaults.
+- Pointer capture (`Window.capturePointer` is a no-op): needed for drags and sliders; the ui can approximate by tracking the active element.
+- Font fallback in `measure`, so layout matches drawing (listed in `gris-rework.md`).
+- Wrapped text measurement (the ui does word wrapping with `Font.measure`).
+
+## Not goals
+
+Shaping, bidi, ligatures (same limit as gris), a web view, accessibility tree (design the node tree so it can be added), macOS backend.
+
+## Order of work (the Claude/OpenCode loop, one unit each)
+
+1. `style` + `layout` (flexbox) with the full test suite first. Largest and most self-contained: good first unit.
+2. `element` builders + `hit` state machine.
+3. `paint` (recording painter + real gris painter) and `app` frame loop, with entities and dirty tracking.
+4. Widgets: button, label, checkbox, scroll view; the demo.
+5. Focus, key contexts/actions, text input.

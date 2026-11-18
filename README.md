@@ -3,6 +3,9 @@
 The windowing, GPU and drawing layer under the Fugon editor: native windows and input (X11, Wayland, Win32), an OpenGL
 renderer, font lookup and glyph rasterization, and a canvas to draw on. Internal to Fugon for now; not a framework.
 
+> **`ui` is experimental.** `src/ui` (module `ui`, [docs/ui-design.md](docs/ui-design.md)) is a prototyping framework built on gris. The flat
+> `gris` interface is what Fugon uses and is frozen for it: changes are additive only, and `gris` never depends on `ui`.
+
 ```zig
 var window = try gris.Window.init(gpa, .{ .title = "app" });
 defer window.deinit();

@@ -14,4 +14,15 @@ pub fn build(b: *std.Build) void {
 
     const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = gris }));
     b.step("test", "Run the tests").dependOn(&run_tests.step);
+
+    // EXPERIMENTAL: `ui`, a prototyping framework on top of gris (docs/ui-design.md). It imports gris, never the reverse,
+    // and nothing in the `gris` module above depends on it.
+    const ui = b.addModule("ui", .{
+        .root_source_file = b.path("src/ui/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "gris", .module = gris }},
+    });
+    const run_ui_tests = b.addRunArtifact(b.addTest(.{ .root_module = ui }));
+    b.step("test-ui", "Run the ui tests (experimental)").dependOn(&run_ui_tests.step);
 }

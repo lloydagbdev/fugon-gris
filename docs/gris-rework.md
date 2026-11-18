@@ -5,6 +5,9 @@ others yet). It started inside the fugon repository and was extracted to its own
 history before that is there. This file records the state of the code and the rework it still needs, so that the interface is not
 locked in before the editor has used it.
 
+> **Note (2026-11-18):** an experimental `ui` module now lives in `src/ui` (see `ui-design.md`). It does not change the rule below, and
+> the rework items in this file must not change the `gris` interface fugon uses without fugon's agreement.
+
 ## Scope: what belongs in gris
 
 gris is the windowing, GPU and drawing layer. UI (layout, widgets, split trees, the glyph grid, the title bar's
