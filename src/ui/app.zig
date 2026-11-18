@@ -6,6 +6,7 @@
 //! 1. Each event goes through `hit.State.handle` against the scene of the previous build. The pointer for a button event is the event's own
 //!    position, for the others the frame's.
 //! 2. Each resulting `Interaction` is dispatched to its target element's handler (`click` -> `handlers.click`, `press`, `drag`, `scroll`, `key`, `text`, `hover`).
+//!    A `hover` interaction has two targets: the handler of `to` runs (it is the node hovered now) and so does that of `from` (it lost the hover).
 //!    Before the user's `scroll` handler, a `scroll` interaction on an `Overflow.scroll` element with a key moves its offset in `ScrollState` by
 //!    `delta * scroll_step` (clamped to the content) whether or not it has a handler.
 //!    A handler having run means state may have changed: the tree is rebuilt. Handlers run before the rebuild, so they may mutate app state freely.
@@ -99,6 +100,8 @@ pub const Core = struct {
     interactions: std.ArrayList(hit.Interaction) = .empty,
     bounds: Rect = .{},
     has_built: bool = false,
+    /// Device pixels per logical pixel, set by the host before `frame`; what `Cx.scale` shows.
+    scale: f32 = 1,
 
     pub fn init(gpa: std.mem.Allocator, text_spec: element.TextSpec, root: Root, opts: Options) Core {
         return .{
@@ -114,20 +117,227 @@ pub const Core = struct {
     }
 
     pub fn deinit(c: *Core) void {
-        _ = c;
-        @panic("TODO");
+        c.interactions.deinit(c.gpa);
+        c.scroll.deinit();
+        c.store.deinit();
+        c.built.deinit();
+        c.arena.deinit();
+        c.interactions = .empty;
     }
 
     /// One frame. `pointer` is null when it is outside the window.
     pub fn frame(c: *Core, events: []const gris.Event, bounds: Rect, pointer: ?Point, now_ms: u64) !FrameResult {
-        _ = c;
-        _ = events;
-        _ = bounds;
-        _ = pointer;
-        _ = now_ms;
-        @panic("TODO");
+        var result: FrameResult = .{};
+        for (events) |ev| {
+            if (ev == .close) result.quit = true;
+        }
+
+        // What the events are about to change about looks, so the rebuild decision can see the change.
+        const before: LookState = .{ .focused = c.hit_state.focused, .pressed = c.hit_state.pressed };
+
+        // Steps 1 and 2. Handlers run before any rebuild, so they may change app state freely.
+        c.interactions.clearRetainingCapacity();
+        try c.feed(events, pointer, now_ms);
+        var did: Dispatch = .{};
+        for (c.interactions.items) |it| {
+            const one = try c.dispatch(it);
+            did.handler_ran = did.handler_ran or one.handler_ran;
+            did.scrolled = did.scrolled or one.scrolled;
+            if (it == .hover) {
+                did.hover_look = did.hover_look or c.lookMayChange(it.hover.from) or c.lookMayChange(it.hover.to);
+            }
+        }
+
+        // Step 3.
+        if (!c.needsRebuild(bounds, before, did)) return result;
+
+        // Steps 4 and 5: the tree is rebuilt (the arena reset is the rebuild's first act, so the element pointers
+        // the steps above used are only now invalid), then the state forgets gone nodes and re-checks the pointer.
+        c.interactions.clearRetainingCapacity();
+        result.request_after = try c.rebuild(bounds, now_ms);
+        result.rebuilt = true;
+        c.hit_state.sceneChanged(c.built.count());
+        try c.hit_state.pointerAt(c.gpa, &c.built.scene, pointer, &c.interactions);
+        for (c.interactions.items) |it| _ = try c.dispatch(it);
+        return result;
+    }
+
+    /// Step 1: feeds the frame's events through `hit.State` against the scene of the previous build.
+    fn feed(c: *Core, events: []const gris.Event, pointer: ?Point, now_ms: u64) !void {
+        if (events.len == 0) {
+            // gris reports a pointer move as state, not as an event: with no event, the frame's pointer is the move.
+            try c.hit_state.pointerAt(c.gpa, &c.built.scene, pointer, &c.interactions);
+            return;
+        }
+        for (events) |ev| {
+            // A button event happened where the button is; every other event works on the frame's pointer.
+            const at: ?Point = switch (ev) {
+                .button => |b| b.pos,
+                else => pointer,
+            };
+            try c.hit_state.handle(c.gpa, &c.built.scene, ev, at, now_ms, &c.interactions);
+        }
+    }
+
+    /// Step 2: one interaction. A scroll offset moves before the user's scroll handler runs.
+    fn dispatch(c: *Core, it: hit.Interaction) !Dispatch {
+        switch (it) {
+            .hover => |h| {
+                // Both sides hear about the change: the handler of `to` is the one that is hovered now, and the
+                // handler of `from` is the one that lost it (it can tell by comparing with `it.hover.to`).
+                const ran_to = c.runHandler(h.to, it);
+                const ran_from = if (h.from != h.to) c.runHandler(h.from, it) else false;
+                return .{ .handler_ran = ran_to or ran_from };
+            },
+            .scroll => |s| return .{
+                .scrolled = try c.applyScroll(s.target, s.delta),
+                .handler_ran = c.runHandler(s.target, it),
+            },
+            else => return .{ .handler_ran = c.runHandler(targetOf(it), it) },
+        }
+    }
+
+    /// Runs the handler `it` names on the element of node `id`; false when the element has none.
+    fn runHandler(c: *const Core, id: ?hit.Id, it: hit.Interaction) bool {
+        const h = c.handlerOf(id, it) orelse return false;
+        h.func(h.ctx, it);
+        return true;
+    }
+
+    fn handlerOf(c: *const Core, id: ?hit.Id, it: hit.Interaction) ?element.Handler {
+        const node = id orelse return null;
+        const i: usize = @backingInt(node);
+        const elements = c.built.elements.items;
+        if (i >= elements.len) return null;
+        return switch (it) {
+            .click => elements[i].handlers.click,
+            .press => elements[i].handlers.press,
+            .drag => elements[i].handlers.drag,
+            .scroll => elements[i].handlers.scroll,
+            .key => elements[i].handlers.key,
+            .text => elements[i].handlers.text,
+            .hover => elements[i].handlers.hover,
+            // Neither has a handler of its own: release and focus only change state (and so a look).
+            .release, .focus => null,
+        };
+    }
+
+    /// Moves the offset of the scroll view `target` names by `delta` times the wheel step, clamped to its content;
+    /// true when the offset moved.
+    fn applyScroll(c: *Core, target: hit.Id, delta: Point) !bool {
+        const node: usize = @backingInt(target);
+        const elements = c.built.elements.items;
+        if (node >= elements.len) return false;
+        const e = elements[node];
+        if (e.overflow != .scroll) return false;
+        // An unkeyed scroll view has no offset to remember (see `element.childScroll`).
+        const key = e.key orelse return false;
+
+        const before = c.scroll.get(key);
+        const view = c.built.rect(node);
+        try c.scroll.scrollBy(key, .{
+            .x = scrollPixels(delta.x, c.opts.scroll_step),
+            .y = scrollPixels(delta.y, c.opts.scroll_step),
+        }, c.built.contentSize(node), .{ .w = view.w, .h = view.h });
+        const after = c.scroll.get(key);
+        return after.x != before.x or after.y != before.y;
+    }
+
+    /// Step 3: whether this frame owes a rebuild.
+    fn needsRebuild(c: *const Core, bounds: Rect, before: LookState, did: Dispatch) bool {
+        if (!c.has_built or !sameRect(c.bounds, bounds)) return true;
+        if (did.handler_ran or did.scrolled or did.hover_look) return true;
+        // Focus, and a press or a release, change looks (`Built.lookOf`).
+        if (before.focused != c.hit_state.focused or before.pressed != c.hit_state.pressed) return true;
+        return c.store.anyDirty();
+    }
+
+    /// Steps 4 and 5: resets the arena, runs `render`, lays the tree out. Returns `render`'s wake request.
+    fn rebuild(c: *Core, bounds: Rect, now_ms: u64) !?f64 {
+        _ = c.arena.reset(.retain_capacity);
+        var ctx = element.Ctx.init(c.arena.allocator(), c.text_spec);
+        var cx = Cx{
+            .ui = &ctx,
+            .store = &c.store,
+            .bounds = bounds,
+            .scale = c.scale,
+            .now_ms = now_ms,
+        };
+        const root = c.root.render(c.root.ctx, &cx);
+        c.built.build(root, .{ .w = bounds.w, .h = bounds.h }, &c.scroll) catch |err| {
+            // A frame that failed is no frame: the next one starts over (`needsRebuild` asks `has_built`).
+            c.has_built = false;
+            return err;
+        };
+        c.bounds = bounds;
+        c.has_built = true;
+        c.store.cleanAll();
+        return cx.wake_after;
+    }
+
+    /// Whether hover moving to or from `id` can change what is drawn: `id` or an ancestor of it has a hover or
+    /// active look, or a hover handler.
+    fn lookMayChange(c: *const Core, id: ?hit.Id) bool {
+        const node = id orelse return false;
+        if (@backingInt(node) >= c.built.elements.items.len) return false;
+        for (c.built.elements.items, 0..) |e, n| {
+            if (!hasStateLook(e)) continue;
+            if (c.built.scene.isAncestorOrSelf(@fromBackingInt(@intCast(n)), node)) return true;
+        }
+        return false;
     }
 };
+
+/// The parts of `hit.State` a frame's events may change that can change a look.
+const LookState = struct { focused: ?hit.Id, pressed: ?hit.Id };
+
+/// What dispatching the frame's interactions did, for the rebuild decision.
+const Dispatch = struct {
+    handler_ran: bool = false,
+    scrolled: bool = false,
+    /// A pointer-only frame whose hover moved to or from an element a look depends on.
+    hover_look: bool = false,
+};
+
+/// Whether hover or press state can change how `e` looks.
+fn hasStateLook(e: *const element.Element) bool {
+    return e.handlers.hover != null or
+        !std.meta.eql(e.hover_look, element.LookOverride{}) or
+        !std.meta.eql(e.active_look, element.LookOverride{});
+}
+
+/// The node an interaction is for; null for the ones that name none (`focus`).
+fn targetOf(it: hit.Interaction) ?hit.Id {
+    return switch (it) {
+        .click => |x| x.target,
+        .press => |x| x.target,
+        .release => |x| x.target,
+        .drag => |x| x.target,
+        .scroll => |x| x.target,
+        .key => |x| x.target,
+        .text => |x| x.target,
+        .hover => |x| x.to,
+        .focus => null,
+    };
+}
+
+/// One axis of a wheel delta in logical pixels: `delta` times `step`, with a non-finite delta or a step that is NaN
+/// contributing nothing and the result bounded so a sum of offsets stays finite.
+fn scrollPixels(delta: f32, step: f32) f32 {
+    if (!std.math.isFinite(delta)) return 0;
+    const px = delta * step;
+    if (std.math.isNan(px)) return 0;
+    return std.math.clamp(px, -max_offset, max_offset);
+}
+
+/// Largest distance one wheel event may move a scroll view, in logical pixels: `layout`'s bound, so an offset plus
+/// every ancestor's stays a finite f32.
+const max_offset: f32 = 1e7;
+
+/// Bounds are equal when all four sides are; a NaN side compares unequal, which only costs a rebuild.
+fn sameRect(a: Rect, b: Rect) bool {
+    return a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h;
+}
 
 /// A window with a `Core` driving it.
 pub const App = struct {
@@ -143,13 +353,52 @@ pub const App = struct {
 
     /// Opens a window and runs until it is closed. `io` is for the monotonic clock.
     pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config, root: Root) !void {
-        _ = gpa;
-        _ = io;
-        _ = config;
-        _ = root;
-        @panic("TODO");
+        var window = try gris.Window.init(gpa, .{
+            .title = config.title,
+            .size = config.size,
+            .headless = config.headless,
+        });
+        defer window.deinit();
+
+        // A GL context needs a drawable, so the window comes first and the `Gpu` is destroyed before it. Fonts are
+        // loaded from the `Fonts` that outlives the `Core` (its `TextSpec` points at one of them).
+        var gpu = try gris.Gpu.init(gpa, &window);
+        defer gpu.deinit();
+
+        var fonts = try gris.Fonts.init(gpa);
+        defer fonts.deinit();
+        const font = try fonts.load(.{ .family = config.font_family, .size = config.font_size });
+
+        var core = Core.init(gpa, element.TextSpec.fromFont(font), root, config.options);
+        defer core.deinit();
+
+        while (window.nextFrame()) |frame| {
+            core.scale = frame.scale;
+            const result = try core.frame(frame.events, frame.bounds, frame.pointer, monotonicMs(io));
+            if (result.quit) window.close();
+            if (result.request_after) |seconds| window.requestFrameAfter(seconds);
+
+            // Every frame handed out is painted, rebuilt or not: an expose needs pixels.
+            var canvas = gpu.begin(&window) orelse continue; // nothing to draw on (zero-sized)
+            canvas.rect(frame.bounds, .{ .fill = config.options.background });
+            var gp: paint_mod.GrisPainter = .{ .canvas = &canvas };
+            paint_mod.paint(&core.built, &core.hit_state, gp.painter());
+            canvas.end();
+        }
     }
 };
+
+/// Milliseconds on the monotonic clock, which is what `Cx.now_ms` and multi-click timing expect.
+fn monotonicMs(io: std.Io) u64 {
+    const ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    return @intCast(@max(ms, 0));
+}
+
+// `App.run` needs a window and a GPU, so no test can call it. Referencing it here makes `zig build test-ui` compile
+// its body anyway, so a type error in the loop cannot wait for the first real run to show up.
+comptime {
+    _ = &App.run;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Tests: the specification of `Core`. (`App` needs a window; see the headless smoke test at the end.)
@@ -327,7 +576,7 @@ test "a wheel over nothing scrollable does nothing" {
     f.init();
     defer f.deinit();
     _ = try f.frame(&.{}, null);
-    const r = try f.frame(&.{.{ .scroll = .{ .delta = pt(0, 1), .mods = .{} } }}, pt(10, 10));
+    const r = try f.frame(&.{.{ .scroll = .{ .delta = pt(0, 1), .mods = .{} } }}, pt(10, 50)); // over "plain": no hover look
     try testing.expect(!r.rebuilt);
     try testing.expectEqual(@as(u32, 0), f.demo.scrolls);
 }
