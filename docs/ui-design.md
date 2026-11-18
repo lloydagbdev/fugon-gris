@@ -97,7 +97,7 @@ Try it: `zig build run-ui-demo` (`examples/ui_demo.zig`).
 
 Known limits and next steps:
 - Widgets still missing: tooltip and virtualized list; multi-line input, mouse selection and clipboard are not implemented.
-- Auto-width items in a row do not shrink below their max-content when it fits (no min-content measure), so two long texts side by side overflow.
+- Min-content: an auto-width row item shrinks down to its longest unbreakable run (`Tree.minContentWidth`, asked of a leaf's measure as `measure(ctx, 0)`), so long texts side by side wrap. Items still do not break a word.
 - Images, icons, shadows, per-corner radii, animation helpers, pointer cursors per element, clipboard and IME wiring.
 - `App.run` is only exercised by the demo (it needs a window and a GPU).
 - The font `sans-serif` (NotoSans-Regular.ttf here) fails with `FT_New_Face failed` in gris's `Gpu` font load, so the demo asks for `monospace`.

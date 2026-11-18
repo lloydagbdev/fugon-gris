@@ -18,6 +18,8 @@
 //! - Fit-content: an `.auto` width is the content width clamped to the width available in the containing content box
 //!   (`min(max-content, available)`), so text wraps at the space it is given instead of overflowing on one line. A
 //!   wrapped height is measured at the width the item finally gets, so it matches what the content is drawn at.
+//! - Min-content: an `.auto`-width, `.auto`-min row item does not shrink below its min-content width (a leaf's
+//!   `measure(ctx, 0).w`, the longest unbreakable run; containers add or take the largest of their children).
 //! - Cross axis: `align_items` (or the child's `align_self`); `.stretch` only applies to children whose cross size is
 //!   `.auto`. An `.auto` cross width that is not stretched is fit-content; the cross height is the content height at
 //!   the item's final width. A line of a single-line container has the container's inner cross size when that is
@@ -47,7 +49,8 @@ pub const NodeId = enum(u32) { _ };
 pub const Size = struct { w: f32 = 0, h: f32 = 0 };
 
 /// Measures a leaf. `max_width` null asks for the max-content size (one line); a number asks for the size when
-/// the content may be at most that wide (wrapped text). `ctx` is whatever the caller registered.
+/// the content may be at most that wide (wrapped text). `max_width` 0 asks for the min-content size: the width of the
+/// widest unbreakable run (a word). `ctx` is whatever the caller registered.
 pub const MeasureFn = *const fn (ctx: ?*anyopaque, max_width: ?f32) Size;
 
 const Node = struct {
@@ -145,6 +148,13 @@ pub const Tree = struct {
     /// farthest in-flow child's outer box (margin included) plus the node's padding and border on that side. For a
     /// node whose children fit it is not less than the node's own size... except it is never clamped up: a node
     /// 100 wide with a 40 wide child and no padding has a content width of 40. A scroll view compares it to `rect`.
+    /// The narrowest the node can be without breaking an unbreakable run (CSS min-content), border box. An explicit
+    /// width is its own min-content; a leaf asks its measure for `max_width` 0; a row adds its in-flow children (outer
+    /// sizes, plus gaps; the largest when it wraps), a column takes the largest; padding and border are added.
+    pub fn minContentWidth(t: *const Tree, id: NodeId) f32 {
+        return minContent(t, id);
+    }
+
     pub fn contentSize(t: *const Tree, id: NodeId) Size {
         return t.nodes.items[@backingInt(id)].content;
     }
@@ -307,6 +317,32 @@ fn zeroSubtree(t: *Tree, id: NodeId) void {
     n.content = .{};
     var child = n.first_child;
     while (child) |cid| : (child = nodeAt(t, cid).next) zeroSubtree(t, cid);
+}
+
+fn minContent(t: *const Tree, id: NodeId) f32 {
+    const n = nodeAt(t, id);
+    if (resolveLength(n.style.width, 0, false)) |w| return clampExtent(w, n.style.min_width, n.style.max_width);
+    const pad = paddingBorderOn(n.style, .x);
+    if (!hasInFlowChild(t, id)) {
+        var content: f32 = 0;
+        if (n.measure) |measure| content = sane(measure(n.measure_ctx, 0).w);
+        return clampExtent(content + pad, n.style.min_width, n.style.max_width);
+    }
+    const row_sum = n.style.direction == .row and !n.style.wrap;
+    var content: f32 = 0;
+    var first = true;
+    var child = n.first_child;
+    while (child) |cid| : (child = nodeAt(t, cid).next) {
+        const cs = nodeAt(t, cid).style;
+        if (!isInFlow(cs)) continue;
+        const outer = minContent(t, cid) + marginOn(cs, .x);
+        if (row_sum) {
+            if (!first) content += mainGapFor(n.style, .x);
+            content += outer;
+        } else content = @max(content, outer);
+        first = false;
+    }
+    return clampExtent(content + pad, n.style.min_width, n.style.max_width);
 }
 
 /// The border-box width the node wants when its width is `auto`: its content, measured without a width limit.
@@ -583,7 +619,7 @@ fn distribute(items: []Item, content_main: f32, gap: f32) void {
 }
 
 /// The automatic minimum width of a row item (CSS's content-based minimum): an `.auto` width whose content fits
-/// the space the parent gives it (`avail`) does not shrink below that content, so fit-content acts as a floor.
+/// the space the parent gives it (`avail`) does not shrink below its min-content (the longest unbreakable run).
 /// 0 for a decided width/basis, for heights, and for content wider than the space (those shrink as usual).
 fn autoMinMain(t: *const Tree, id: NodeId, main_ax: Axis, avail: f32) std.mem.Allocator.Error!f32 {
     if (main_ax != .x) return 0;
@@ -591,9 +627,9 @@ fn autoMinMain(t: *const Tree, id: NodeId, main_ax: Axis, avail: f32) std.mem.Al
     if (resolveLength(n.style.basis, avail, true) != null) return 0;
     if (resolveLength(n.style.width, avail, true) != null) return 0;
     const content = try autoWidth(t, id);
-    if (content > sane(avail) + fit_epsilon) return 0;
+    const floor = minContent(t, id);
     const max = maxOn(n.style, .x) orelse max_size;
-    return @min(content, sane(max));
+    return @min(@min(floor, content), sane(max));
 }
 
 /// Solves the main axis: bases, line breaks, then grow/shrink per line. When `content_h` is null a column's main
@@ -894,13 +930,16 @@ fn fixed(w: f32, h: f32) Style {
 }
 
 /// A text leaf of `chars` characters, each 10 wide and 20 tall, wrapping at whole characters.
+/// `word` is the longest unbreakable run in characters (the min-content width); lines never get narrower than it.
 const FakeText = struct {
     chars: u32,
+    word: u32 = 1,
 
     fn measure(ctx: ?*anyopaque, max_width: ?f32) Size {
         const self: *const FakeText = @ptrCast(@alignCast(ctx.?));
         const n: f32 = @floatFromInt(self.chars);
-        const per_line: f32 = if (max_width) |m| @max(1, @floor(m / 10)) else n;
+        const word: f32 = @floatFromInt(@max(1, self.word));
+        const per_line: f32 = if (max_width) |m| @max(word, @floor(m / 10)) else n;
         const lines = @ceil(n / per_line);
         return .{ .w = @min(n, per_line) * 10, .h = lines * 20 };
     }
@@ -1227,7 +1266,7 @@ test "fit-content: an auto-sized item that is not stretched is at most as wide a
 test "fit-content does not shrink an item whose content fits, and a row item takes what the main axis gives it" {
     var t = Tree.init(testing.allocator);
     defer t.deinit();
-    var short: FakeText = .{ .chars = 3 };
+    var short: FakeText = .{ .chars = 3, .word = 3 };
     var long: FakeText = .{ .chars = 30 };
     const root = try t.add(null, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .align_items = .start });
     const a = try textLeaf(&t, root, &short, .{});
@@ -1236,6 +1275,89 @@ test "fit-content does not shrink an item whose content fits, and a row item tak
     try expectRect(r(0, 0, 30, 20), t.rect(a));
     // b shrinks to the 70 left and wraps at 7 characters: 5 lines
     try expectRect(r(30, 0, 70, 100), t.rect(b));
+}
+
+test "min-content: a row of two texts shrinks each down to its longest word and wraps" {
+    var t = Tree.init(testing.allocator);
+    defer t.deinit();
+    var a_text: FakeText = .{ .chars = 12, .word = 3 };
+    var b_text: FakeText = .{ .chars = 12, .word = 3 };
+    const root = try t.add(null, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 }, .align_items = .start });
+    const a = try textLeaf(&t, root, &a_text, .{});
+    const b = try textLeaf(&t, root, &b_text, .{});
+    try t.compute(root, .{ .w = 999, .h = 999 });
+    // each is 120 wide in one line; together 240 > 200, so each gets 100 and wraps to two lines
+    try expectRect(r(0, 0, 100, 40), t.rect(a));
+    try expectRect(r(100, 0, 100, 40), t.rect(b));
+}
+
+test "min-content: the longest word is a floor for an auto-width row item" {
+    var t = Tree.init(testing.allocator);
+    defer t.deinit();
+    var a_text: FakeText = .{ .chars = 30, .word = 8 };
+    var b_text: FakeText = .{ .chars = 30, .word = 8 };
+    const root = try t.add(null, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .align_items = .start });
+    const a = try textLeaf(&t, root, &a_text, .{});
+    const b = try textLeaf(&t, root, &b_text, .{});
+    try t.compute(root, .{ .w = 999, .h = 999 });
+    // 80 each is the least they get: they overflow the 100 rather than break a word
+    try testing.expectApproxEqAbs(@as(f32, 80), t.rect(a).w, eps);
+    try testing.expectApproxEqAbs(@as(f32, 80), t.rect(b).w, eps);
+    try testing.expectApproxEqAbs(@as(f32, 80), t.rect(b).x, eps);
+}
+
+test "min-content: a container's is its children's (row: sum and gaps, column: largest) plus padding and border" {
+    var t = Tree.init(testing.allocator);
+    defer t.deinit();
+    var x: FakeText = .{ .chars = 20, .word = 4 };
+    var y: FakeText = .{ .chars = 20, .word = 6 };
+    const row = try t.add(null, .{ .gap_x = 5, .padding = .all(2), .border = .{ .left = 1 } });
+    _ = try textLeaf(&t, row, &x, .{});
+    _ = try textLeaf(&t, row, &y, .{ .margin = .{ .left = 3 } });
+    // 40 + 5 + (3 + 60) + padding 4 + border 1
+    try testing.expectApproxEqAbs(@as(f32, 113), t.minContentWidth(row), eps);
+
+    const col = try t.add(null, .{ .direction = .column, .padding = .all(2) });
+    _ = try textLeaf(&t, col, &x, .{});
+    _ = try textLeaf(&t, col, &y, .{});
+    try testing.expectApproxEqAbs(@as(f32, 64), t.minContentWidth(col), eps);
+}
+
+test "min-content: an explicit width is its own min-content; a leaf without a measure is 0 plus padding" {
+    var t = Tree.init(testing.allocator);
+    defer t.deinit();
+    const fixed_node = try t.add(null, fixed(70, 10));
+    try testing.expectEqual(@as(f32, 70), t.minContentWidth(fixed_node));
+    const bare = try t.add(null, .{ .padding = .xy(4, 0) });
+    try testing.expectEqual(@as(f32, 8), t.minContentWidth(bare));
+}
+
+test "min-content: a nested container item shrinks to its own min-content, not to zero" {
+    var t = Tree.init(testing.allocator);
+    defer t.deinit();
+    var a_text: FakeText = .{ .chars = 30, .word = 7 };
+    var b_text: FakeText = .{ .chars = 30, .word = 7 };
+    const root = try t.add(null, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .align_items = .start });
+    const box_a = try t.add(root, .{ .direction = .column, .padding = .all(5) });
+    _ = try textLeaf(&t, box_a, &a_text, .{});
+    const box_b = try t.add(root, .{ .direction = .column, .padding = .all(5) });
+    _ = try textLeaf(&t, box_b, &b_text, .{});
+    try t.compute(root, .{ .w = 999, .h = 999 });
+    try testing.expectApproxEqAbs(@as(f32, 80), t.rect(box_a).w, eps); // 70 + 10 padding
+    try testing.expectApproxEqAbs(@as(f32, 80), t.rect(box_b).w, eps);
+}
+
+test "min-content: an explicit min_width still wins, and shrink 0 is untouched" {
+    var t = Tree.init(testing.allocator);
+    defer t.deinit();
+    var a_text: FakeText = .{ .chars = 30, .word = 8 };
+    var b_text: FakeText = .{ .chars = 30, .word = 8 };
+    const root = try t.add(null, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .align_items = .start });
+    const a = try textLeaf(&t, root, &a_text, .{ .min_width = 20 });
+    const b = try textLeaf(&t, root, &b_text, .{ .shrink = 0 });
+    try t.compute(root, .{ .w = 999, .h = 999 });
+    try testing.expectApproxEqAbs(@as(f32, 100), t.rect(b).w, eps); // shrink 0 keeps its basis: fit-content, 300 clamped to the 100 available
+    try testing.expect(t.rect(a).w >= 20);
 }
 
 test "min and max clamp an explicit size" {

@@ -754,6 +754,19 @@ test "text sizes itself from the measurer and wraps at the width it gets" {
     try testing.expectEqual(@as(usize, 2), f.built.lines.items[3].items.len);
 }
 
+test "two long texts side by side in a row share the width and wrap at word boundaries" {
+    var f = try Fx.init();
+    defer f.deinit();
+    const root = f.ctx.div().w(200).itemsStart()
+        .child(f.ctx.text("aaa bbb ccc ddd"))
+        .child(f.ctx.text("eee fff ggg hhh"));
+    try f.build(root, 300, 300);
+    try expectRect(0, 0, 100, 40, f.built.rect(1));
+    try expectRect(100, 0, 100, 40, f.built.rect(2));
+    try testing.expectEqual(@as(usize, 2), f.built.lines.items[1].items.len);
+    try testing.expectEqual(@as(usize, 2), f.built.lines.items[2].items.len);
+}
+
 test "textWith uses its own spec" {
     var f = try Fx.init();
     defer f.deinit();
