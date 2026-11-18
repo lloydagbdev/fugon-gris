@@ -99,6 +99,19 @@ Known limits and next steps:
 - Widgets still missing: tooltip and virtualized list; multi-line input, mouse selection and clipboard are not implemented.
 - Min-content: an auto-width row item shrinks down to its longest unbreakable run (`Tree.minContentWidth`, asked of a leaf's measure as `measure(ctx, 0)`), so long texts side by side wrap. Items still do not break a word.
 - Images, icons, shadows, per-corner radii, animation helpers, pointer cursors per element, clipboard and IME wiring.
-- `App.run` is only exercised by the demo (it needs a window and a GPU).
+- `App.run` itself is only exercised by the demo (it needs a window); `Core` plus painting through a real `Gpu` is covered by a headless pixel test.
+- Layout limits: negative margins are clamped to 0; the width of an absolute child with `auto` width is its max-content, not fit-content; a wrapped column with an auto width can measure its height at a different width than it is laid out at.
+- A `Core` must not be moved after its first frame (elements point at `core.ctx`).
 - The font `sans-serif` (NotoSans-Regular.ttf here) fails with `FT_New_Face failed` in gris's `Gpu` font load, so the demo asks for `monospace`.
   The failure is in gris, not in `ui`, and fugon is not affected (it uses `monospace`).
+
+## Next steps, in the order I would take them (not started)
+
+1. Virtualized list (long lists are the first thing prototypes hit): needs the scroll offset and the viewport in the render, and layout of only the visible rows.
+2. Images and icons (gris needs texture drawing first, additive), then box shadows and per-corner radii (`RectStyle` fields with defaults).
+3. Per-element mouse cursors, clipboard, mouse selection and IME in `input`; a multi-line input after that.
+4. Tooltip (an absolute element shown after a hover delay: `cx.requestFrameAfter` already exists for the timer).
+5. Animation helpers on top of `requestFrameAfter`.
+6. A decision on `AGENTS.md`: it exists untracked in the primary gris checkout (`main`) and in this branch, so merging `claude/ui` into `main` needs that copy removed or committed first.
+
+Working method for every unit: skeleton and tests first (seen failing), an OpenCode run in its own worktree, then validate the diff and the tests in Debug, ReleaseSafe and ReleaseFast, plus `zig build test` for gris, before merging.
