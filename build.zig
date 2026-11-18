@@ -25,4 +25,16 @@ pub fn build(b: *std.Build) void {
     });
     const run_ui_tests = b.addRunArtifact(b.addTest(.{ .root_module = ui }));
     b.step("test-ui", "Run the ui tests (experimental)").dependOn(&run_ui_tests.step);
+
+    const demo = b.addExecutable(.{
+        .name = "ui-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/ui_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ui", .module = ui }},
+        }),
+    });
+    b.step("ui-demo", "Build the ui demo (experimental)").dependOn(&b.addInstallArtifact(demo, .{}).step);
+    b.step("run-ui-demo", "Run the ui demo (experimental)").dependOn(&b.addRunArtifact(demo).step);
 }

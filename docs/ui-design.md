@@ -86,10 +86,16 @@ frame with `Window.requestFrameAfter`, and paints every frame it is handed (an e
 
 Shaping, bidi, ligatures (same limit as gris), a web view, accessibility tree (design the node tree so it can be added), macOS backend.
 
-## Order of work (the Claude/OpenCode loop, one unit each)
+## Status (2026-11-18)
 
-1. `style` + `layout` (flexbox) with the full test suite first. Largest and most self-contained: good first unit.
-2. `element` builders + `hit` state machine.
-3. `paint` (recording painter + real gris painter) and `app` frame loop, with entities and dirty tracking.
-4. Widgets: button, label, checkbox, scroll view; the demo.
-5. Focus, key contexts/actions, text input.
+Done and tested (`zig build test-ui`): style, flexbox layout with fit-content, text wrapping, entity store with dirty tracking, hit-testing and
+focus/click/drag/scroll state, the element builders, scroll state, painting through a `Painter`, and the frame loop `Core` / `App.run`.
+Try it: `zig build run-ui-demo` (`examples/ui_demo.zig`).
+
+Known limits and next steps:
+- Widgets (checkbox, text input, tooltip, virtualized list) are not written; the demo builds a button and a card as plain functions.
+- Auto-width items in a row do not shrink below their max-content when it fits (no min-content measure), so two long texts side by side overflow.
+- Images, icons, shadows, per-corner radii, animation helpers, pointer cursors per element, clipboard and IME wiring.
+- `App.run` is only exercised by the demo (it needs a window and a GPU).
+- The font `sans-serif` (NotoSans-Regular.ttf here) fails with `FT_New_Face failed` in gris's `Gpu` font load, so the demo asks for `monospace`.
+  The failure is in gris, not in `ui`, and fugon is not affected (it uses `monospace`).
