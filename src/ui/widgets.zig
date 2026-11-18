@@ -100,6 +100,37 @@ fn onKey(field: *TextField, it: hit.Interaction) void {
     }
 }
 
+pub const ListOptions = struct {
+    /// Number of rows.
+    count: usize,
+    /// Every row is this tall (logical pixels); anything below 1 or not finite counts as 1.
+    row_height: f32,
+    /// Height of the list's viewport; not finite or negative counts as 0.
+    height: f32,
+    /// Rows built beyond the visible ones on each side, so a fast wheel never shows a gap.
+    overscan: usize = 2,
+};
+
+pub const RowRange = struct { first: usize, end: usize };
+
+/// The rows to build for a scroll `offset` (pixels from the top, any value: negative, NaN or too large are clamped to what
+/// `count` rows allow). `first..end` covers every row that intersects the viewport, plus `overscan` on each side, clipped to
+/// `0..count`. Never more than `ceil(height / row_height) + 1 + 2 * overscan` rows; empty when `count` is 0.
+pub fn visibleRange(o: ListOptions, offset: f32) RowRange {
+    _ = .{ o, offset };
+    @panic("TODO");
+}
+
+/// A scroll view of `o.count` rows of `o.row_height` that builds only the visible rows. `rowFn(ptr, cx, index)` makes the
+/// content of one row; it is wrapped in a div of exactly `row_height` that does not shrink. The list is a flex column of
+/// `o.height`, scrollable, keyed `key` (the offset is read from `cx.scrollOffset(key)`): a spacer for the rows above, the built
+/// rows, a spacer for the rows below, so the content is `count * row_height` tall and the scrollbar maths of the frame loop
+/// work unchanged. The row wrappers have no key.
+pub fn virtualList(cx: *Cx, key: []const u8, o: ListOptions, comptime T: type, ptr: *T, comptime rowFn: fn (*T, *Cx, usize) *Element) *Element {
+    _ = .{ cx, key, o, ptr, rowFn };
+    @panic("TODO");
+}
+
 pub const Move = enum { left, right, home, end };
 
 /// A single-line editor model. The buffer is bytes (any bytes are accepted by `setText`); `cursor` and `anchor` are byte offsets
@@ -651,4 +682,170 @@ test "Cx.isFocused follows the focused key, as of the render that is running" {
     try testing.expect(fx.page.in_focused);
     try fx.click("btn");
     try testing.expect(!fx.page.in_focused);
+}
+
+// ---- virtual list
+
+test "visibleRange: top, middle, bottom, overscan and clipping" {
+    const o: ListOptions = .{ .count = 100, .row_height = 20, .height = 100, .overscan = 2 };
+    const top = visibleRange(o, 0);
+    try testing.expectEqual(@as(usize, 0), top.first);
+    try testing.expectEqual(@as(usize, 7), top.end); // rows 0..4 visible, 2 overscan after
+    const mid = visibleRange(o, 410); // row 20 starts at 400: rows 20..25 touch 410..510
+    try testing.expectEqual(@as(usize, 18), mid.first);
+    try testing.expectEqual(@as(usize, 28), mid.end);
+    const bottom = visibleRange(o, 1900); // content 2000, viewport 100
+    try testing.expectEqual(@as(usize, 100), bottom.end);
+    try testing.expectEqual(@as(usize, 93), bottom.first);
+    const past = visibleRange(o, 99999);
+    try testing.expectEqual(bottom.first, past.first);
+    try testing.expectEqual(bottom.end, past.end);
+    const neg = visibleRange(o, -50);
+    try testing.expectEqual(top.first, neg.first);
+    try testing.expectEqual(top.end, neg.end);
+}
+
+test "visibleRange: odd inputs" {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const empty = visibleRange(.{ .count = 0, .row_height = 20, .height = 100 }, 0);
+    try testing.expectEqual(empty.first, empty.end);
+    const a = visibleRange(.{ .count = 10, .row_height = 0, .height = 100 }, 0); // row height counts as 1
+    try testing.expectEqual(@as(usize, 0), a.first);
+    try testing.expectEqual(@as(usize, 10), a.end);
+    const b = visibleRange(.{ .count = 10, .row_height = nan, .height = nan }, nan);
+    try testing.expect(b.first <= b.end and b.end <= 10);
+    const c = visibleRange(.{ .count = 10, .row_height = inf, .height = -5 }, inf);
+    try testing.expect(c.first <= c.end and c.end <= 10);
+    const huge = visibleRange(.{ .count = std.math.maxInt(usize), .row_height = 1, .height = 10, .overscan = std.math.maxInt(usize) }, 1e30);
+    try testing.expect(huge.first <= huge.end);
+}
+
+test "visibleRange: never builds more than the viewport needs (randomized; set replay_seed to replay)" {
+    const seed = replay_seed orelse @as(u64, std.testing.random_seed);
+    errdefer std.debug.print("vlist fuzz seed: {d}\n", .{seed});
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    for (0..5000) |_| {
+        const o: ListOptions = .{
+            .count = rnd.uintLessThan(usize, 100000),
+            .row_height = rnd.float(f32) * 60 + 1,
+            .height = rnd.float(f32) * 800,
+            .overscan = rnd.uintLessThan(usize, 5),
+        };
+        const off = rnd.float(f32) * 4e6 - 1e5;
+        const r = visibleRange(o, off);
+        try testing.expect(r.first <= r.end and r.end <= o.count);
+        const cap: usize = @as(usize, @intFromFloat(@ceil(o.height / o.row_height))) + 1 + 2 * o.overscan;
+        try testing.expect(r.end - r.first <= cap);
+        // every row that intersects the viewport is built
+        const max_off = @max(0, @as(f32, @floatFromInt(o.count)) * o.row_height - o.height);
+        const eff = std.math.clamp(off, 0, max_off);
+        if (o.count > 0) {
+            const first_vis: usize = @min(o.count - 1, @as(usize, @intFromFloat(@floor(eff / o.row_height))));
+            try testing.expect(r.first <= first_vis and first_vis < r.end);
+        }
+    }
+}
+
+const ListPage = struct {
+    rows_built: usize = 0,
+    clicked: ?usize = null,
+    count: usize = 100000,
+
+    fn row(p: *ListPage, cx: *Cx, i: usize) *Element {
+        p.rows_built += 1;
+        return cx.print("row {d}", .{i}).withKey(std.fmt.allocPrint(cx.ui.arena, "r{d}", .{i}) catch "r");
+    }
+    fn render(p: *ListPage, cx: *Cx) *Element {
+        p.rows_built = 0;
+        return cx.div().flexCol().w(300).h(200).itemsStart()
+            .child(virtualList(cx, "list", .{ .count = p.count, .row_height = 20, .height = 100 }, ListPage, p, row).w(200));
+    }
+};
+
+const ListFx = struct {
+    page: ListPage = .{},
+    core: app.Core = undefined,
+    fn init(fx: *ListFx) void {
+        fx.core = app.Core.init(testing.allocator, fake_spec, app.Root.of(ListPage, &fx.page, ListPage.render), .{});
+    }
+    fn deinit(fx: *ListFx) void {
+        fx.core.deinit();
+    }
+    fn frame(fx: *ListFx, events: []const gris.Event, pointer: ?Point) !app.FrameResult {
+        return fx.core.frame(events, bounds, pointer, 0);
+    }
+    fn wheel(fx: *ListFx, dy: f32) !void {
+        _ = try fx.frame(&.{.{ .scroll = .{ .delta = pt(0, dy), .mods = .{} } }}, pt(10, 50));
+    }
+    fn hasRow(fx: *ListFx, i: usize) bool {
+        var buf: [16]u8 = undefined;
+        const k = std.fmt.bufPrint(&buf, "r{d}", .{i}) catch return false;
+        return fx.core.built.nodeByKey(k) != null;
+    }
+};
+
+test "virtualList: builds only the visible rows of a huge list and sizes the content for all of them" {
+    var fx: ListFx = .{};
+    fx.init();
+    defer fx.deinit();
+    _ = try fx.frame(&.{}, null);
+    try testing.expect(fx.page.rows_built > 0 and fx.page.rows_built <= 10);
+    try testing.expect(fx.hasRow(0) and fx.hasRow(4) and !fx.hasRow(50));
+    const list = fx.core.built.nodeByKey("list").?;
+    try testing.expectApproxEqAbs(@as(f32, 2_000_000), fx.core.built.contentSize(list).h, 1);
+    try testing.expect(fx.core.built.elements.items.len < 60);
+}
+
+test "virtualList: the wheel scrolls and the rows follow" {
+    var fx: ListFx = .{};
+    fx.init();
+    defer fx.deinit();
+    _ = try fx.frame(&.{}, null);
+    try fx.wheel(5); // 5 * 40 = 200 px = 10 rows
+    try testing.expectEqual(@as(f32, 200), fx.core.scroll.get("list").y);
+    try testing.expect(fx.hasRow(10) and fx.hasRow(14) and !fx.hasRow(0));
+    try testing.expect(fx.page.rows_built <= 10);
+}
+
+test "virtualList: the end of the list is reachable and clamped" {
+    var fx: ListFx = .{};
+    fx.init();
+    defer fx.deinit();
+    fx.page.count = 50; // 1000 px of content, viewport 100: max offset 900
+    _ = try fx.frame(&.{}, null);
+    for (0..40) |_| try fx.wheel(1);
+    try testing.expectEqual(@as(f32, 900), fx.core.scroll.get("list").y);
+    try testing.expect(fx.hasRow(49));
+    try testing.expect(!fx.hasRow(0));
+}
+
+test "virtualList: zero rows is an empty list, and it can grow again" {
+    var fx: ListFx = .{};
+    fx.init();
+    defer fx.deinit();
+    fx.page.count = 0;
+    _ = try fx.frame(&.{}, null);
+    try testing.expectEqual(@as(usize, 0), fx.page.rows_built);
+    fx.page.count = 3;
+    fx.core.store.notify(try fx.core.store.create(u8, 0));
+    _ = try fx.frame(&.{}, null);
+    try testing.expectEqual(@as(usize, 3), fx.page.rows_built);
+}
+
+test "virtualList: the offset is kept when rows are rebuilt, and a shrinking list re-clamps" {
+    var fx: ListFx = .{};
+    fx.init();
+    defer fx.deinit();
+    _ = try fx.frame(&.{}, null);
+    try fx.wheel(100); // far down
+    const y = fx.core.scroll.get("list").y;
+    try testing.expect(y > 0);
+    fx.page.count = 10; // content 200, viewport 100: the old offset is past the end
+    fx.core.store.notify(try fx.core.store.create(u8, 0));
+    _ = try fx.frame(&.{}, null);
+    try testing.expect(fx.hasRow(9)); // the last rows are built, no gap and no panic
+    // the stored offset is clamped to the new content (200 - 100), else the view would show nothing
+    try testing.expect(fx.core.scroll.get("list").y <= 100);
 }

@@ -42,6 +42,15 @@ pub const Cx = struct {
     /// The key of the element that has focus (as of the last build), set by `Core` before each render. Null when nothing
     /// has focus or the focused element has no key.
     focused_key: ?[]const u8 = null,
+    /// The scroll offsets of the frame loop (set by `Core` before each render; null in a hand-made `Cx`).
+    scroll: ?*const element.ScrollState = null,
+
+    /// The current scroll offset of the scroll view keyed `key` ((0, 0) when unknown). A scroll that moves it rebuilds the tree,
+    /// so a render can choose what to build from it (a virtualized list).
+    pub fn scrollOffset(cx: *const Cx, key: []const u8) Point {
+        const sc = cx.scroll orelse return .{ .x = 0, .y = 0 };
+        return sc.get(key);
+    }
 
     /// Whether the element keyed `key` has focus. Focus changes rebuild the tree, so a render can draw a focus ring or a caret.
     pub fn isFocused(cx: *const Cx, key: []const u8) bool {
