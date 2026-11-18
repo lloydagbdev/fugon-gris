@@ -39,56 +39,190 @@ pub const Flags = struct {
     }
 };
 
+/// A press this soon (and this close) after the previous one on the same target continues the click count.
 pub const multi_click_ms: u64 = 400;
+/// How far the pointer may be from the previous press and still continue the click count, in logical pixels.
 pub const multi_click_slop: f32 = 4;
+/// Triple click is the deepest the count goes; later presses keep counting 3 rather than starting over.
 pub const max_click_count: u8 = 3;
+
+/// One node: its rectangle relative to the parent, its flags, and the links that make the tree and the root list
+/// walkable without allocating. Children are a doubly-linked list in paint order (later siblings on top); roots are a
+/// doubly-linked list too, so hit testing can start at the topmost node and walk down without recursion.
+const Node = struct {
+    rect: Rect,
+    flags: Flags,
+    parent: ?Id = null,
+    first_child: ?Id = null,
+    last_child: ?Id = null,
+    prev: ?Id = null,
+    next: ?Id = null,
+    prev_root: ?Id = null,
+    next_root: ?Id = null,
+};
+
+/// The largest index an `Id` (`u32`) can name. A scene may grow one past that before `add` refuses, which keeps the
+/// `@intCast` below in range; memory runs out long before this is reachable on any real target.
+const max_nodes: usize = std.math.maxInt(u32);
 
 pub const Scene = struct {
     gpa: std.mem.Allocator,
+    nodes: std.ArrayList(Node) = .empty,
+    first_root: ?Id = null,
+    last_root: ?Id = null,
 
     pub fn init(gpa: std.mem.Allocator) Scene {
         return .{ .gpa = gpa };
     }
     pub fn deinit(s: *Scene) void {
-        _ = s;
-        @panic("TODO");
+        s.nodes.deinit(s.gpa);
+        s.nodes = .empty;
+        s.first_root = null;
+        s.last_root = null;
     }
     /// Forgets every node, keeping memory, for rebuilding each frame.
     pub fn clear(s: *Scene) void {
-        _ = s;
-        @panic("TODO");
+        s.nodes.clearRetainingCapacity();
+        s.first_root = null;
+        s.last_root = null;
     }
     /// Adds a node as the last (topmost) child of `parent`, or a new root when null. `rect` is relative to the parent.
     pub fn add(s: *Scene, parent: ?Id, rect: Rect, flags: Flags) !Id {
-        _ = s;
-        _ = parent;
-        _ = rect;
-        _ = flags;
-        @panic("TODO");
+        if (parent) |p| {
+            // A bad parent is a caller bug, but not a panic: report it before anything is linked.
+            if (s.node(p) == null) return error.InvalidParent;
+        }
+        if (s.nodes.items.len > max_nodes) return error.OutOfMemory;
+        const id: Id = @fromBackingInt(@intCast(s.nodes.items.len));
+        try s.nodes.append(s.gpa, .{ .rect = rect, .flags = flags, .parent = parent });
+        if (parent) |p| {
+            const pn = &s.nodes.items[@backingInt(p)];
+            if (pn.last_child) |last| {
+                s.nodes.items[@backingInt(last)].next = id;
+                s.nodes.items[@backingInt(id)].prev = last;
+            } else {
+                pn.first_child = id;
+            }
+            pn.last_child = id;
+        } else {
+            if (s.last_root) |last| {
+                s.nodes.items[@backingInt(last)].next_root = id;
+                s.nodes.items[@backingInt(id)].prev_root = last;
+            } else {
+                s.first_root = id;
+            }
+            s.last_root = id;
+        }
+        return id;
     }
     /// The rectangle in root coordinates.
     pub fn absolute(s: *const Scene, id: Id) Rect {
-        _ = s;
-        _ = id;
-        @panic("TODO");
+        const self = s.node(id) orelse return .{};
+        var out = self.rect;
+        var parent = self.parent;
+        while (parent) |pid| {
+            const pn = s.node(pid) orelse break;
+            out.x += pn.rect.x;
+            out.y += pn.rect.y;
+            parent = pn.parent;
+        }
+        return out;
     }
     pub fn hitTest(s: *const Scene, p: Point) ?Id {
-        _ = s;
-        _ = p;
-        @panic("TODO");
+        // Reverse paint order: the last-painted node first, then its subtree from the top, then its earlier siblings,
+        // then its parent. The first hittable node that contains `p` wins; transparent ones are skipped.
+        var cur = s.topmost();
+        while (cur) |id| {
+            const n = s.node(id) orelse return null;
+            if (n.flags.hittable() and s.containsWithClip(id, p)) return id;
+            cur = s.nextTopmost(id);
+        }
+        return null;
     }
     /// True when `ancestor` is `id` or one of its ancestors.
     pub fn isAncestorOrSelf(s: *const Scene, ancestor: Id, id: Id) bool {
-        _ = s;
-        _ = ancestor;
-        _ = id;
-        @panic("TODO");
+        if (s.node(ancestor) == null) return false;
+        var cur: ?Id = id;
+        while (cur) |c| {
+            if (c == ancestor) return true;
+            const n = s.node(c) orelse return false;
+            cur = n.parent;
+        }
+        return false;
     }
-    /// Focusable nodes in tree (pre-)order, appended to `out`.
+    /// Focusable nodes in tree (pre-)order, appended to `out`. Appends allocate with the scene's allocator, so `out`
+    /// must be freed with the same one.
     pub fn focusOrder(s: *const Scene, out: *std.ArrayList(Id)) !void {
-        _ = s;
-        _ = out;
-        @panic("TODO");
+        try s.collectFocus(s.gpa, out);
+    }
+
+    /// Focusable nodes in tree (pre-)order, appended to `out` with `gpa` (so a caller with its own scratch
+    /// allocator can free the list with it even when an append fails half way).
+    fn collectFocus(s: *const Scene, gpa: std.mem.Allocator, out: *std.ArrayList(Id)) !void {
+        var cur = s.first_root;
+        while (cur) |id| {
+            const n = s.node(id) orelse return;
+            if (n.flags.focusable) try out.append(gpa, id);
+            cur = s.nextPre(id);
+        }
+    }
+
+    fn node(s: *const Scene, id: Id) ?*const Node {
+        const i: usize = @backingInt(id);
+        if (i >= s.nodes.items.len) return null;
+        return &s.nodes.items[i];
+    }
+
+    /// The last-painted node of all: the deepest last child of the last root.
+    fn topmost(s: *const Scene) ?Id {
+        const root = s.last_root orelse return null;
+        return s.deepestLast(root);
+    }
+
+    /// The deepest node that follows `id`'s last-child chain (or `id` when it has no children).
+    fn deepestLast(s: *const Scene, id: Id) Id {
+        var cur = id;
+        while (s.node(cur)) |n| {
+            cur = n.last_child orelse break;
+        }
+        return cur;
+    }
+
+    /// The next node in reverse paint order after `id` (whose subtree has been visited): the start of the previous
+    /// sibling's subtree, else the parent, else the previous root's subtree.
+    fn nextTopmost(s: *const Scene, id: Id) ?Id {
+        const n = s.node(id) orelse return null;
+        if (n.prev) |prev| return s.deepestLast(prev);
+        if (n.parent) |parent| return parent;
+        if (n.prev_root) |root| return s.deepestLast(root);
+        return null;
+    }
+
+    /// The next node in pre-order: the first child, else the next sibling of the nearest ancestor that has one, else
+    /// the next root.
+    fn nextPre(s: *const Scene, id: Id) ?Id {
+        const n = s.node(id) orelse return null;
+        if (n.first_child) |child| return child;
+        var cur = id;
+        while (true) {
+            const c = s.node(cur) orelse return null;
+            if (c.next) |sib| return sib;
+            cur = c.parent orelse return c.next_root;
+        }
+    }
+
+    /// Whether `p` is inside `id` in root coordinates and inside every ancestor that clips. A rectangle with a NaN
+    /// or negative size contains no point, so such a node (or clip) never matches.
+    fn containsWithClip(s: *const Scene, id: Id, p: Point) bool {
+        const n = s.node(id) orelse return false;
+        if (!s.absolute(id).contains(p.x, p.y)) return false;
+        var parent = n.parent;
+        while (parent) |pid| {
+            const pn = s.node(pid) orelse return false;
+            if (pn.flags.clip and !s.absolute(pid).contains(p.x, p.y)) return false;
+            parent = pn.parent;
+        }
+        return true;
     }
 };
 
@@ -115,50 +249,209 @@ pub const State = struct {
     /// Feeds one gris event. `pointer` is the pointer position after the event (null when it left the window); a change of
     /// it since the last call is a move. `now_ms` is any monotonic clock, used for multi-clicks. Interactions are appended to `out`.
     pub fn handle(st: *State, gpa: std.mem.Allocator, scene: *const Scene, event: gris.Event, pointer: ?Point, now_ms: u64, out: *std.ArrayList(Interaction)) !void {
-        _ = st;
-        _ = gpa;
-        _ = scene;
-        _ = event;
-        _ = pointer;
-        _ = now_ms;
-        _ = out;
-        @panic("TODO");
+        const moved = !samePointer(st.last_pos, pointer);
+        // Hover follows the pointer on every event, so a scene that was rebuilt under a still pointer is picked up.
+        try st.updateHover(gpa, scene, pointer, out);
+        // A button event reports its own position (the drag, if any, already happened in the moves before it); every
+        // other kind of event carrying a new pointer position is a move.
+        if (moved and event != .button) try st.emitDrag(gpa, pointer, out);
+
+        switch (event) {
+            .button => |b| {
+                if (b.pressed) {
+                    try st.pressEvent(gpa, scene, b, now_ms, out);
+                } else {
+                    try st.releaseEvent(gpa, scene, b, out);
+                }
+            },
+            .scroll => |sc| {
+                if (st.scrollTarget(scene, pointer)) |target| {
+                    try out.append(gpa, .{ .scroll = .{ .target = target, .delta = sc.delta, .mods = sc.mods } });
+                }
+            },
+            .key => |k| try out.append(gpa, .{ .key = .{
+                .target = st.focused,
+                .key = k.key,
+                .mods = k.mods,
+                .action = k.action,
+                .char = k.char,
+            } }),
+            .text => |codepoint| try out.append(gpa, .{ .text = .{ .target = st.focused, .codepoint = codepoint } }),
+            .focus => |has_focus| {
+                if (!has_focus) {
+                    // The window lost focus: nothing is hovered or pressed any more, but the focused node stays.
+                    try st.setHovered(gpa, null, out);
+                    st.pressed = null;
+                    st.last_pos = null;
+                }
+            },
+            .close, .preedit => {},
+        }
+
+        st.last_pos = pointer;
     }
 
     /// A pointer position without an event (a frame where only the pointer moved or the scene changed under it).
     pub fn pointerAt(st: *State, gpa: std.mem.Allocator, scene: *const Scene, pointer: ?Point, out: *std.ArrayList(Interaction)) !void {
-        _ = st;
-        _ = gpa;
-        _ = scene;
-        _ = pointer;
-        _ = out;
-        @panic("TODO");
+        const moved = !samePointer(st.last_pos, pointer);
+        try st.updateHover(gpa, scene, pointer, out);
+        if (moved) try st.emitDrag(gpa, pointer, out);
+        st.last_pos = pointer;
     }
 
     pub fn isHovered(st: *const State, scene: *const Scene, id: Id) bool {
-        _ = st;
-        _ = scene;
-        _ = id;
-        @panic("TODO");
+        const hovered = st.hovered orelse return false;
+        return scene.isAncestorOrSelf(id, hovered);
     }
 
     /// Moves focus to the next (or previous) focusable node in tree order, wrapping; emits `focus`. Without a focused node it picks the first (last).
     pub fn focusNext(st: *State, gpa: std.mem.Allocator, scene: *const Scene, reverse: bool, out: *std.ArrayList(Interaction)) !void {
-        _ = st;
-        _ = gpa;
-        _ = scene;
-        _ = reverse;
-        _ = out;
-        @panic("TODO");
+        var order: std.ArrayList(Id) = .empty;
+        defer order.deinit(gpa); // also frees a partly filled list when an append below fails
+        try scene.collectFocus(gpa, &order);
+        const n = order.items.len;
+        if (n == 0) return;
+
+        var index: usize = if (reverse) n - 1 else 0;
+        if (st.focused) |focused| {
+            for (order.items, 0..) |id, i| {
+                if (id == focused) {
+                    index = if (reverse) (i + n - 1) % n else (i + 1) % n;
+                    break;
+                }
+            }
+        }
+
+        const to = order.items[index];
+        const from = st.focused;
+        if (from == null or from.? != to) {
+            try out.append(gpa, .{ .focus = .{ .from = from, .to = to } });
+            st.focused = to;
+        }
     }
 
     /// Forgets state about nodes that no longer exist (the scene was rebuilt smaller): ids >= `node_count` are dropped without events.
     pub fn sceneChanged(st: *State, node_count: usize) void {
-        _ = st;
-        _ = node_count;
-        @panic("TODO");
+        if (st.hovered) |id| {
+            if (!live(id, node_count)) st.hovered = null;
+        }
+        if (st.pressed) |id| {
+            if (!live(id, node_count)) st.pressed = null;
+        }
+        if (st.focused) |id| {
+            if (!live(id, node_count)) st.focused = null;
+        }
+        if (st.last_press) |press| {
+            if (!live(press.target, node_count)) st.last_press = null;
+        }
+    }
+
+    fn updateHover(st: *State, gpa: std.mem.Allocator, scene: *const Scene, pointer: ?Point, out: *std.ArrayList(Interaction)) !void {
+        const to: ?Id = if (pointer) |p| scene.hitTest(p) else null;
+        try st.setHovered(gpa, to, out);
+    }
+
+    /// Records the new hovered node, emitting `hover` only when it changes.
+    fn setHovered(st: *State, gpa: std.mem.Allocator, to: ?Id, out: *std.ArrayList(Interaction)) !void {
+        if (to == st.hovered) return;
+        const from = st.hovered;
+        try out.append(gpa, .{ .hover = .{ .from = from, .to = to } });
+        st.hovered = to;
+    }
+
+    /// A moved pointer with a button held drags the pressed target, wherever the pointer is now.
+    fn emitDrag(st: *State, gpa: std.mem.Allocator, pointer: ?Point, out: *std.ArrayList(Interaction)) !void {
+        const target = st.pressed orelse return;
+        const pos = pointer orelse return;
+        const prev = st.last_pos orelse pos;
+        try out.append(gpa, .{ .drag = .{ .target = target, .pos = pos, .delta = .{ .x = pos.x - prev.x, .y = pos.y - prev.y } } });
+    }
+
+    fn pressEvent(st: *State, gpa: std.mem.Allocator, scene: *const Scene, b: ButtonEvent, now_ms: u64, out: *std.ArrayList(Interaction)) !void {
+        const hit = scene.hitTest(b.pos);
+
+        // Focus moves first, even when the press lands on nothing clickable (that is how focus is cleared).
+        const focus_from = st.focused;
+        const focus_to = nearest(scene, hit, .focusable);
+        if (focus_from != focus_to) {
+            try out.append(gpa, .{ .focus = .{ .from = focus_from, .to = focus_to } });
+            st.focused = focus_to;
+        }
+
+        const target = nearest(scene, hit, .clickable) orelse return;
+        const count = st.nextClickCount(target, b.pos, now_ms);
+        try out.append(gpa, .{ .press = .{ .target = target, .button = b.button, .pos = b.pos, .count = count } });
+        st.pressed = target;
+        st.pressed_button = b.button;
+    }
+
+    fn releaseEvent(st: *State, gpa: std.mem.Allocator, scene: *const Scene, b: ButtonEvent, out: *std.ArrayList(Interaction)) !void {
+        const under = nearest(scene, scene.hitTest(b.pos), .clickable);
+        if (st.pressed) |target| {
+            // Another button's release neither ends this capture nor clicks it.
+            if (b.button != st.pressed_button) return;
+            try out.append(gpa, .{ .release = .{ .target = target, .button = b.button, .pos = b.pos } });
+            const same_target = if (under) |u| u == target else false;
+            if (same_target) {
+                const count = if (st.last_press) |last| (if (last.target == target) last.count else 1) else 1;
+                try out.append(gpa, .{ .click = .{ .target = target, .button = b.button, .pos = b.pos, .count = count } });
+            }
+            st.pressed = null;
+            return;
+        }
+        if (under) |target| try out.append(gpa, .{ .release = .{ .target = target, .button = b.button, .pos = b.pos } });
+    }
+
+    /// The count this press gets: one higher than the previous one on the same target when it is close enough in
+    /// time and space, otherwise 1. Records the press for the next one (and for the click).
+    fn nextClickCount(st: *State, target: Id, pos: Point, now_ms: u64) u8 {
+        const count: u8 = if (st.last_press) |last| blk: {
+            const near_enough = last.target == target and now_ms -| last.time_ms <= multi_click_ms and withinSlop(last.pos, pos);
+            break :blk if (near_enough) @min(last.count +| 1, max_click_count) else 1;
+        } else 1;
+        st.last_press = .{ .target = target, .pos = pos, .time_ms = now_ms, .count = count };
+        return count;
+    }
+
+    fn scrollTarget(st: *State, scene: *const Scene, pointer: ?Point) ?Id {
+        const pos = pointer orelse st.last_pos orelse return null;
+        return nearest(scene, scene.hitTest(pos), .scrollable);
     }
 };
+
+/// The nearest ancestor-or-self of `from` that has `want` set; null when there is none.
+fn nearest(scene: *const Scene, from: ?Id, want: Want) ?Id {
+    var cur = from;
+    while (cur) |id| {
+        const n = scene.node(id) orelse return null;
+        const found = switch (want) {
+            .clickable => n.flags.clickable,
+            .scrollable => n.flags.scrollable,
+            .focusable => n.flags.focusable,
+        };
+        if (found) return id;
+        cur = n.parent;
+    }
+    return null;
+}
+
+const ButtonEvent = @FieldType(gris.Event, "button");
+const Want = enum { clickable, scrollable, focusable };
+
+fn live(id: Id, node_count: usize) bool {
+    return @as(usize, @backingInt(id)) < node_count;
+}
+
+fn samePointer(a: ?Point, b: ?Point) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return a.?.x == b.?.x and a.?.y == b.?.y;
+}
+
+fn withinSlop(a: Point, b: Point) bool {
+    const dx = a.x - b.x;
+    const dy = a.y - b.y;
+    return dx * dx + dy * dy <= multi_click_slop * multi_click_slop;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Tests: the specification.
