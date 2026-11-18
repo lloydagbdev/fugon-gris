@@ -48,6 +48,14 @@ examples/ui_demo.zig    runnable prototype
 Everything except `app.zig` and the real `Painter` needs no window, so the tests run in CI without a GPU. `app.zig` is tested with
 gris's headless window and `Window.inject`.
 
+### Text width and scroll offsets (element.zig, paint.zig)
+
+- A text leaf measures through `text.wrap` at the width layout asks about. For drawing it is re-wrapped at its own content-box
+  width, capped by the content-box width of the element it sits in: an item whose max-content width overflows its container still
+  draws its lines inside that container.
+- `ScrollState` keeps offsets by element `key` between frames. A `.scroll` element shifts its children in the scene and in painting
+  (never in layout), so `absoluteRect` is the layout position plus every ancestor's offset.
+
 ## What gris lacks that ui needs (additive only)
 
 - Image/texture drawing and icons (milestone 2; milestone 1 draws shapes and text).

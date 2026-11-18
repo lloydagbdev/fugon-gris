@@ -384,32 +384,59 @@ pub const ScrollState = struct {
         return .{ .gpa = gpa };
     }
     pub fn deinit(s: *ScrollState) void {
-        _ = s;
-        @panic("TODO");
+        // Every stored key is a copy this map owns; the values are plain points.
+        var it = s.offsets.keyIterator();
+        while (it.next()) |key| s.gpa.free(key.*);
+        s.offsets.deinit(s.gpa);
+        s.offsets = .empty;
     }
     /// (0, 0) for an unknown key.
     pub fn get(s: *const ScrollState, key: []const u8) Point {
-        _ = s;
-        _ = key;
-        @panic("TODO");
+        return s.offsets.get(key) orelse .{ .x = 0, .y = 0 };
     }
     /// Stores a copy of the key.
     pub fn set(s: *ScrollState, key: []const u8, offset: Point) !void {
-        _ = s;
-        _ = key;
-        _ = offset;
-        @panic("TODO");
+        // An existing key keeps its copy: only the value changes.
+        if (s.offsets.getPtr(key)) |p| {
+            p.* = offset;
+            return;
+        }
+        const copy = try s.gpa.dupe(u8, key);
+        errdefer s.gpa.free(copy);
+        try s.offsets.put(s.gpa, copy, offset);
     }
     /// Adds `delta` to the stored offset and clamps it to `0..max(0, content - viewport)` on each axis (NaN counts as 0).
     pub fn scrollBy(s: *ScrollState, key: []const u8, delta: Point, content: layout.Size, viewport: layout.Size) !void {
-        _ = s;
-        _ = key;
-        _ = delta;
-        _ = content;
-        _ = viewport;
-        @panic("TODO");
+        const cur = s.get(key);
+        try s.set(key, .{
+            .x = clampScroll(finiteOr0(cur.x) + finiteOr0(delta.x), scrollExtent(content.w, viewport.w)),
+            .y = clampScroll(finiteOr0(cur.y) + finiteOr0(delta.y), scrollExtent(content.h, viewport.h)),
+        });
     }
 };
+
+/// How far one axis of a scroll view can move: the content past the viewport, never negative. Non-finite
+/// sizes count as 0, as everywhere in `layout`.
+fn scrollExtent(content: f32, viewport: f32) f32 {
+    const c = if (std.math.isFinite(content)) @max(content, 0) else 0;
+    const v = if (std.math.isFinite(viewport)) @max(viewport, 0) else 0;
+    return @max(c - v, 0);
+}
+
+/// A scroll offset is a distance in logical pixels: NaN and infinities become 0, and it is clamped to
+/// `max_scroll` so that sums over a deep tree stay finite.
+fn clampScroll(v: f32, max: f32) f32 {
+    if (!std.math.isFinite(v)) return 0;
+    return std.math.clamp(v, 0, @max(max, 0));
+}
+
+fn finiteOr0(v: f32) f32 {
+    return if (std.math.isFinite(v)) v else 0;
+}
+
+/// Largest logical size or offset the ui does arithmetic with, in pixels. It is `layout`'s own bound; keeping
+/// scroll offsets inside it means a rectangle plus every ancestor's offset is still a finite f32.
+const max_scroll: f32 = 1e7;
 
 /// Where an element ended up. Node ids are indexes in tree order and equal in `tree` and `scene`.
 pub const Built = struct {
@@ -429,8 +456,33 @@ pub const Built = struct {
         return .{ .gpa = gpa, .tree = layout.Tree.init(gpa), .scene = hit.Scene.init(gpa) };
     }
     pub fn deinit(b: *Built) void {
-        _ = b;
-        @panic("TODO");
+        b.clear();
+        b.lines.deinit(b.gpa);
+        b.elements.deinit(b.gpa);
+        b.scroll.deinit(b.gpa);
+        b.text_colors.deinit(b.gpa);
+        b.lines = .empty;
+        b.elements = .empty;
+        b.scroll = .empty;
+        b.text_colors = .empty;
+        b.tree.deinit();
+        b.scene.deinit();
+        // `layout.Tree.deinit` leaves its node list undefined; start both over so a `Built` that is deinited
+        // twice (or deinited and reused) never touches freed memory.
+        b.tree = layout.Tree.init(b.gpa);
+        b.scene = hit.Scene.init(b.gpa);
+    }
+
+    /// Forgets every node and frees what the lists own (the wrapped-line lists), keeping the outer buffers.
+    /// No allocation, so it is safe on the failure path of `build`.
+    fn clear(b: *Built) void {
+        for (b.lines.items) |*lines| lines.deinit(b.gpa);
+        b.lines.clearRetainingCapacity();
+        b.elements.clearRetainingCapacity();
+        b.scroll.clearRetainingCapacity();
+        b.text_colors.clearRetainingCapacity();
+        b.tree.clear();
+        b.scene.clear();
     }
 
     /// Lays out `root` in `available`, filling the tree, the scene (rectangles shifted by each ancestor's scroll offset from `scroll`,
@@ -438,11 +490,76 @@ pub const Built = struct {
     /// block), the wrapped lines and the inherited text colours. Replaces what the previous call built. `ctx.oom` makes it fail
     /// with `error.OutOfMemory`.
     pub fn build(b: *Built, root: *Element, available: layout.Size, scroll: *const ScrollState) !void {
-        _ = b;
-        _ = root;
-        _ = available;
-        _ = scroll;
-        @panic("TODO");
+        b.clear();
+        // Any failure leaves the `Built` empty rather than half built; `clear` never allocates.
+        errdefer b.clear();
+        if (root.ctx.oom) return error.OutOfMemory;
+        // `display = .none` is in neither structure, so a hidden root is an empty frame.
+        if (root.style.display == .none) return;
+
+        try b.addTree(root, null, root.ctx.default_text_color, scroll);
+
+        // Layout first: node ids equal the indexes the passes above and below use.
+        try b.tree.compute(@fromBackingInt(0), available);
+
+        var next: usize = 0;
+        try b.addScene(root, &next, null, .{ .x = 0, .y = 0 });
+
+        next = 0;
+        try b.rewrap(root, &next, null);
+    }
+
+    /// Pre-order pass 1: one layout node and one entry per list for `e`, then its children.
+    fn addTree(b: *Built, e: *Element, parent: ?usize, inherited: Color, scroll: *const ScrollState) !void {
+        const node = b.elements.items.len;
+        const parent_id: ?layout.NodeId = if (parent) |p| @fromBackingInt(@intCast(p)) else null;
+        _ = try b.tree.add(parent_id, e.style);
+        try b.elements.append(b.gpa, e);
+
+        const color = e.look.text_color orelse inherited;
+        try b.text_colors.append(b.gpa, color);
+        try b.scroll.append(b.gpa, childScroll(e, scroll));
+        try b.lines.append(b.gpa, .empty);
+
+        if (e.kind == .text) b.tree.setMeasure(@fromBackingInt(@intCast(node)), e, measureText);
+
+        for (e.children.items) |c| {
+            if (c.style.display == .none) continue;
+            try b.addTree(c, node, color, scroll);
+        }
+    }
+
+    /// Pre-order pass 2: one scene node per layout node, its rectangle shifted by the parent's scroll offset.
+    fn addScene(b: *Built, e: *Element, next: *usize, parent: ?hit.Id, shift: Point) !void {
+        const node = next.*;
+        next.* = node + 1;
+        const r = b.tree.rect(@fromBackingInt(@intCast(node)));
+        const id = try b.scene.add(parent, .{ .x = r.x - shift.x, .y = r.y - shift.y, .w = r.w, .h = r.h }, flagsOf(e));
+
+        const child_shift = b.scroll.items[node];
+        for (e.children.items) |c| {
+            if (c.style.display == .none) continue;
+            try b.addScene(c, next, id, child_shift);
+        }
+    }
+
+    /// Pre-order pass 3: the lines of each text node at the width it is drawn in. A text node wraps at its own
+    /// content width, but never wider than the content box of the element it sits in: an item whose max-content
+    /// width overflows its container still draws inside that container (see the paint tests).
+    fn rewrap(b: *Built, e: *Element, next: *usize, parent_width: ?f32) !void {
+        const node = next.*;
+        next.* = node + 1;
+        const own = contentWidth(e, b.tree.rect(@fromBackingInt(@intCast(node))));
+        if (e.kind == .text) {
+            const t = e.kind.text;
+            const spec = t.spec orelse e.ctx.default_text;
+            const width = if (parent_width) |p| @min(own, p) else own;
+            try text_mod.wrap(b.gpa, spec.measurer, t.content, width, &b.lines.items[node]);
+        }
+        for (e.children.items) |c| {
+            if (c.style.display == .none) continue;
+            try b.rewrap(c, next, own);
+        }
     }
 
     pub fn count(b: *const Built) usize {
@@ -456,25 +573,33 @@ pub const Built = struct {
 
     /// Border box in root coordinates, from layout, with every ancestor's scroll offset applied.
     pub fn absoluteRect(b: *const Built, node: usize) Rect {
-        _ = b;
-        _ = node;
-        @panic("TODO");
+        if (node >= b.elements.items.len) return .{};
+        // Scene rectangles are the layout rectangles already shifted by the parent's scroll offset, so their
+        // absolute form is the scrolled position.
+        return b.scene.absolute(@fromBackingInt(@intCast(node)));
     }
 
     /// The first node (tree order) whose element has `key`.
     pub fn nodeByKey(b: *const Built, key: []const u8) ?usize {
-        _ = b;
-        _ = key;
-        @panic("TODO");
+        for (b.elements.items, 0..) |e, node| {
+            const k = e.key orelse continue;
+            if (std.mem.eql(u8, k, key)) return node;
+        }
+        return null;
     }
 
     /// The look of `node` now: base, then the hover override when the node is hovered, then the active override when it is the pressed
     /// node (`hit.State.pressed`) or contains it.
     pub fn lookOf(b: *const Built, node: usize, st: *const hit.State) Look {
-        _ = b;
-        _ = node;
-        _ = st;
-        @panic("TODO");
+        if (node >= b.elements.items.len) return .{};
+        const e = b.elements.items[node];
+        const id: hit.Id = @fromBackingInt(@intCast(node));
+        var look = e.look;
+        if (st.isHovered(&b.scene, id)) look = e.hover_look.applyTo(look);
+        if (st.pressed) |pressed| {
+            if (b.scene.isAncestorOrSelf(id, pressed)) look = e.active_look.applyTo(look);
+        }
+        return look;
     }
 
     /// The content size of a scroll view, for `ScrollState.scrollBy`.
@@ -482,6 +607,60 @@ pub const Built = struct {
         return b.tree.contentSize(@fromBackingInt(@intCast(node)));
     }
 };
+
+/// The offset `e` shifts its children by: its stored scroll position for a `.scroll` element with a key,
+/// nothing for anything else (an unkeyed scroll view cannot remember an offset).
+fn childScroll(e: *const Element, scroll: *const ScrollState) Point {
+    if (e.overflow != .scroll) return .{ .x = 0, .y = 0 };
+    const key = e.key orelse return .{ .x = 0, .y = 0 };
+    const got = scroll.get(key);
+    return .{ .x = finiteOffset(got.x), .y = finiteOffset(got.y) };
+}
+
+/// A stored offset used for drawing: non-finite values become 0 and the magnitude is capped, so a rectangle
+/// plus every ancestor's offset stays a finite f32. The sign is kept (a caller may set an overscroll position).
+fn finiteOffset(v: f32) f32 {
+    if (!std.math.isFinite(v)) return 0;
+    return std.math.clamp(v, -max_scroll, max_scroll);
+}
+
+/// Hit-test flags derived from what the element can do.
+fn flagsOf(e: *const Element) hit.Flags {
+    return .{
+        .clickable = e.handlers.click != null or e.handlers.press != null,
+        .scrollable = e.overflow == .scroll,
+        .focusable = e.focusable,
+        .clip = e.overflow != .visible,
+        .block = e.block,
+    };
+}
+
+/// The width of `e`'s content box in `r`: the border box minus padding and border, never negative.
+fn contentWidth(e: *const Element, r: Rect) f32 {
+    const pad = edgesExtent(e.style.padding.horizontal()) + edgesExtent(e.style.border.horizontal());
+    const w = r.w - pad;
+    if (!std.math.isFinite(w) or w <= 0) return 0;
+    return w;
+}
+
+/// One side sum of padding or border: NaN, negative and infinite values are 0 or clamped, as in `layout`.
+fn edgesExtent(v: f32) f32 {
+    if (!(v > 0)) return 0;
+    return @min(v, max_scroll);
+}
+
+/// The measure callback of a text leaf: `text.wrap` with the leaf's own spec (or the context default), at the
+/// width layout asks about. The temporary line list lives in the frame arena the element was made in.
+fn measureText(ctx: ?*anyopaque, max_width: ?f32) layout.Size {
+    const e: *const Element = @ptrCast(@alignCast(ctx orelse return .{}));
+    const t = e.kind.text;
+    const spec = t.spec orelse e.ctx.default_text;
+    var lines: std.ArrayList(text_mod.Line) = .empty;
+    defer lines.deinit(e.ctx.arena);
+    text_mod.wrap(e.ctx.arena, spec.measurer, t.content, max_width, &lines) catch return .{};
+    const ext = text_mod.extent(lines.items, spec.line_height);
+    return .{ .w = ext.w, .h = ext.h };
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Tests: the specification.
@@ -696,8 +875,8 @@ test "a scroll view is scrollable and clips in the scene; clip alone only clips"
     var f = try Fx.init();
     defer f.deinit();
     const root = f.ctx.div().flexCol()
-        .child(f.ctx.div().h(40).scrollable().withKey("s").child(f.ctx.div().h(200).noShrink().focus()))
-        .child(f.ctx.div().h(40).clip().withKey("c").child(f.ctx.div().h(200).noShrink().focus()));
+        .child(f.ctx.div().flexCol().h(40).scrollable().withKey("s").child(f.ctx.div().h(200).noShrink().focus()))
+        .child(f.ctx.div().flexCol().h(40).clip().withKey("c").child(f.ctx.div().h(200).noShrink().focus()));
     try f.build(root, 100, 200);
     // below the clipped views' own rectangles nothing is hit, though the children overflow
     try testing.expect(f.built.scene.hitTest(.{ .x = 5, .y = 100 }) == null);
@@ -729,7 +908,11 @@ test "build twice reuses the Built and does not leak" {
 }
 
 test "an arena that runs out reports OutOfMemory instead of crashing" {
-    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 3 });
+    // The context's arena is the caller's to free: it backs the failing allocator so that the elements the
+    // builders made before the failure are released when this test ends (and are not reported as leaks).
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = 3 });
     var ctx = Ctx.init(failing.allocator(), fake_spec);
     var built = Built.init(testing.allocator);
     defer built.deinit();

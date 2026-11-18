@@ -38,10 +38,110 @@ pub const Painter = struct {
 
 /// Paints `built` through `painter`.
 pub fn paint(built: *const element.Built, st: *const hit.State, painter: Painter) void {
-    _ = built;
-    _ = st;
-    _ = painter;
-    @panic("TODO");
+    if (built.count() == 0) return;
+    paintNode(built, built.elements.items[0], 0, st, painter);
+}
+
+/// Paints one element and its subtree. `node` is its index in `built` (tree order).
+fn paintNode(built: *const element.Built, e: *const element.Element, node: usize, st: *const hit.State, painter: Painter) void {
+    const look = built.lookOf(node, st);
+    const r = built.absoluteRect(node);
+
+    // A background and a border are one `rect` call; `stroke_width` takes the top border's width for every side.
+    const border = edge(e.style.border.top);
+    const has_border = look.border_color != null and border > 0;
+    if (look.bg != null or has_border) {
+        painter.vtable.rect(painter.ctx, r, .{
+            .fill = look.bg,
+            .stroke = if (has_border) look.border_color else null,
+            .radius = if (std.math.isFinite(look.radius)) @max(look.radius, 0) else 0,
+            .stroke_width = border,
+        });
+    }
+
+    if (e.kind == .text) paintText(built, e, node, r, painter);
+
+    const clipped = e.overflow != .visible;
+    if (clipped) painter.vtable.push_clip(painter.ctx, paddingBox(e, r));
+
+    // In-flow children first, with their subtrees, then the absolutely positioned ones on top.
+    paintChildren(built, e, node, st, painter, false);
+    paintChildren(built, e, node, st, painter, true);
+
+    if (clipped) painter.vtable.pop_clip(painter.ctx);
+}
+
+/// Paints the children of `e` (whose node index is `node`) that are (`absolute`) or are not (`!absolute`) out of
+/// the flow. Every child's index in `built` is its start in pre-order, so a subtree is skipped by its size.
+fn paintChildren(built: *const element.Built, e: *const element.Element, node: usize, st: *const hit.State, painter: Painter, absolute: bool) void {
+    var child_node = node + 1;
+    for (e.children.items) |c| {
+        if (c.style.display == .none) continue;
+        if ((c.style.position == .absolute) == absolute) {
+            paintNode(built, c, child_node, st, painter);
+        }
+        child_node += subtreeSize(c);
+    }
+}
+
+/// The number of nodes a subtree contributes to `built`: itself plus every descendant that is not hidden.
+fn subtreeSize(e: *const element.Element) usize {
+    var n: usize = 1;
+    for (e.children.items) |c| {
+        if (c.style.display == .none) continue;
+        n += subtreeSize(c);
+    }
+    return n;
+}
+
+/// One `text` call per wrapped line, the pen on the baseline inside padding and border.
+fn paintText(built: *const element.Built, e: *const element.Element, node: usize, r: Rect, painter: Painter) void {
+    const t = e.kind.text;
+    const spec = t.spec orelse e.ctx.default_text;
+    const color = built.text_colors.items[node];
+    const x = r.x + edge(e.style.padding.left) + edge(e.style.border.left);
+    const top = r.y + edge(e.style.padding.top) + edge(e.style.border.top);
+    const line_height = finite(spec.line_height);
+    const ascent = finite(spec.ascent);
+    for (built.lines.items[node].items, 0..) |line, i| {
+        const s = slice(t.content, line.start, line.end);
+        const y = top + @as(f32, @floatFromInt(i)) * line_height + ascent;
+        painter.vtable.text(painter.ctx, spec, s, .{ .x = x, .y = y }, color);
+    }
+}
+
+/// The padding box of a node in root coordinates: its border box inset by its border.
+fn paddingBox(e: *const element.Element, r: Rect) Rect {
+    const b = e.style.border;
+    return .{
+        .x = r.x + edge(b.left),
+        .y = r.y + edge(b.top),
+        .w = @max(r.w - edge(b.left) - edge(b.right), 0),
+        .h = @max(r.h - edge(b.top) - edge(b.bottom), 0),
+    };
+}
+
+/// A length used for drawing: NaN and negative values become 0, huge ones are clamped, so every emitted
+/// coordinate stays finite.
+fn edge(v: f32) f32 {
+    if (!(v > 0)) return 0;
+    return @min(v, max_extent);
+}
+
+fn finite(v: f32) f32 {
+    if (!std.math.isFinite(v)) return 0;
+    return @min(@max(v, -max_extent), max_extent);
+}
+
+/// Largest logical length painting emits, in pixels. It is `layout`'s bound, which keeps a pen position (a sum
+/// of offsets and line steps) a finite f32.
+const max_extent: f32 = 1e7;
+
+/// `s[start..end]`, clamped to the bytes that exist, so a stale line can never panic the painter.
+fn slice(s: []const u8, start: usize, end: usize) []const u8 {
+    const a = @min(start, s.len);
+    const b = @min(@max(end, a), s.len);
+    return s[a..b];
 }
 
 /// Draws on a gris canvas. Not covered by unit tests (it needs a window and a GPU): `examples` exercise it.
@@ -91,8 +191,13 @@ pub const Recorder = struct {
         return .{ .gpa = gpa };
     }
     pub fn deinit(r: *Recorder) void {
-        _ = r;
-        @panic("TODO");
+        // `text` commands own a copy of their string; the other kinds own nothing.
+        for (r.cmds.items) |c| switch (c) {
+            .text => |t| r.gpa.free(t.s),
+            .rect, .push_clip, .pop_clip => {},
+        };
+        r.cmds.deinit(r.gpa);
+        r.cmds = .empty;
     }
     pub fn painter(r: *Recorder) Painter {
         return .{ .ctx = r, .vtable = &vtable };
@@ -104,27 +209,24 @@ pub const Recorder = struct {
         return @ptrCast(@alignCast(ctx.?));
     }
     fn rect(ctx: ?*anyopaque, r: Rect, style: gris.RectStyle) void {
-        _ = ctx;
-        _ = r;
-        _ = style;
-        @panic("TODO");
+        const rec = self(ctx);
+        rec.cmds.append(rec.gpa, .{ .rect = .{ .r = r, .style = style } }) catch {};
     }
     fn text(ctx: ?*anyopaque, spec: element.TextSpec, s: []const u8, baseline: Point, color: Color) void {
-        _ = ctx;
         _ = spec;
-        _ = s;
-        _ = baseline;
-        _ = color;
-        @panic("TODO");
+        const rec = self(ctx);
+        const copy = rec.gpa.dupe(u8, s) catch return;
+        rec.cmds.append(rec.gpa, .{ .text = .{ .s = copy, .at = baseline, .color = color } }) catch {
+            rec.gpa.free(copy);
+        };
     }
     fn pushClip(ctx: ?*anyopaque, r: Rect) void {
-        _ = ctx;
-        _ = r;
-        @panic("TODO");
+        const rec = self(ctx);
+        rec.cmds.append(rec.gpa, .{ .push_clip = r }) catch {};
     }
     fn popClip(ctx: ?*anyopaque) void {
-        _ = ctx;
-        @panic("TODO");
+        const rec = self(ctx);
+        rec.cmds.append(rec.gpa, .pop_clip) catch {};
     }
 };
 
