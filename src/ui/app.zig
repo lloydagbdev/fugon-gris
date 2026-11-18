@@ -39,6 +39,15 @@ pub const Cx = struct {
     scale: f32,
     now_ms: u64,
     wake_after: ?f64 = null,
+    /// The key of the element that has focus (as of the last build), set by `Core` before each render. Null when nothing
+    /// has focus or the focused element has no key.
+    focused_key: ?[]const u8 = null,
+
+    /// Whether the element keyed `key` has focus. Focus changes rebuild the tree, so a render can draw a focus ring or a caret.
+    pub fn isFocused(cx: *const Cx, key: []const u8) bool {
+        const k = cx.focused_key orelse return false;
+        return std.mem.eql(u8, k, key);
+    }
 
     pub fn div(cx: *Cx) *element.Element {
         return cx.ui.div();

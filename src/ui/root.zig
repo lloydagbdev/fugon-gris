@@ -11,6 +11,7 @@ pub const hit = @import("hit.zig");
 pub const element = @import("element.zig");
 pub const paint = @import("paint.zig");
 pub const app = @import("app.zig");
+pub const widgets = @import("widgets.zig");
 
 test {
     _ = style;
@@ -21,4 +22,5 @@ test {
     _ = element;
     _ = paint;
     _ = app;
+    _ = widgets;
 }
