@@ -56,6 +56,24 @@ gris's headless window and `Window.inject`.
 - `ScrollState` keeps offsets by element `key` between frames. A `.scroll` element shifts its children in the scene and in painting
   (never in layout), so `absoluteRect` is the layout position plus every ancestor's offset.
 
+### The frame loop (app.zig)
+
+`Core.frame` is pure (no window, no GPU). It feeds the frame's events through `hit.State` against the previous build, runs
+the handlers of the resulting interactions (a scroll offset moves before its handler), and then rebuilds the tree only when
+something that can change what is drawn changed: the first frame, new bounds, a handler that ran, a scroll offset that moved,
+focus/press/release, a hover change that a hover or active look (or a hover handler) depends on, or a dirty entity. A rebuild
+resets the frame arena, runs `root.render` and lays the tree out; the state then forgets nodes that are gone and re-checks the
+pointer, dispatching what that produces without a second rebuild. `render` asks for a later frame with
+`cx.requestFrameAfter(seconds)`; the frame result carries the smallest request back to `App`.
+
+A hover change is a rebuild reason when the old or new target (or an ancestor) has a hover or active look or a hover handler.
+Painting always reads the live `hit.State`, so a hover over an element without such a look never needs a rebuild.
+
+`App.run` owns the window, the `Gpu`, the `Fonts` and the `Core`. It asks `Window.nextFrame` for frames, passes the events, the
+bounds, the pointer and a monotonic millisecond count to `Core.frame`, closes the window on `quit`, schedules the requested
+frame with `Window.requestFrameAfter`, and paints every frame it is handed (an expose needs pixels) through
+`paint.GrisPainter`, after filling the frame with the background colour.
+
 ## What gris lacks that ui needs (additive only)
 
 - Image/texture drawing and icons (milestone 2; milestone 1 draws shapes and text).

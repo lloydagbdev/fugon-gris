@@ -42,7 +42,7 @@ pub const TextSpec = struct {
         return .{ .measurer = .{ .ctx = font.entry, .width = fontWidth }, .line_height = m.line_height, .ascent = m.ascent, .font = font };
     }
     fn fontWidth(ctx: ?*anyopaque, s: []const u8) f32 {
-        const entry: *@TypeOf(@as(gris.Font, undefined).entry.*) = @ptrCast(@alignCast(ctx.?));
+        const entry: @TypeOf(@as(gris.Font, undefined).entry) = @ptrCast(@alignCast(ctx.?));
         return (gris.Font{ .entry = entry }).measure(s);
     }
 };
