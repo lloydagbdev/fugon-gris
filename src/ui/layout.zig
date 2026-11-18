@@ -15,8 +15,13 @@
 //! - Content size of a leaf is `measure(null)` for max-content width, `measure(w)` for its height at width `w`.
 //!   Of a container: along its main axis the sum of its children's outer sizes plus gaps; across, the largest;
 //!   plus padding and border. A leaf without a measure has content size 0.
+//! - Fit-content: an `.auto` width is the content width clamped to the width available in the containing content box
+//!   (`min(max-content, available)`), so text wraps at the space it is given instead of overflowing on one line. A
+//!   wrapped height is measured at the width the item finally gets, so it matches what the content is drawn at.
 //! - Cross axis: `align_items` (or the child's `align_self`); `.stretch` only applies to children whose cross size is
-//!   `.auto`. A line of a single-line container has the container's inner cross size when that is definite.
+//!   `.auto`. An `.auto` cross width that is not stretched is fit-content; the cross height is the content height at
+//!   the item's final width. A line of a single-line container has the container's inner cross size when that is
+//!   definite.
 //! - `wrap`: children fill a line until the next one would not fit (its outer basis plus gap), then start a new line.
 //!   A child larger than the line sits alone on one. Lines are packed from the start; there is no `align-content`.
 //! - `justify` distributes free space on each line after growing (so it only matters when nothing grew).
@@ -339,6 +344,16 @@ fn autoWidth(t: *const Tree, id: NodeId) std.mem.Allocator.Error!f32 {
     return clampExtent(content + pad, n.style.min_width, n.style.max_width);
 }
 
+/// The border-box width of an `.auto` width that is not stretched: fit-content, the content width clamped to
+/// `avail` (the containing content box's width), so a wrapped item takes the space it is given. `avail` null asks
+/// for max-content.
+fn fitWidth(t: *const Tree, id: NodeId, avail: ?f32) std.mem.Allocator.Error!f32 {
+    const w = try autoWidth(t, id);
+    const a = avail orelse return w;
+    const n = nodeAt(t, id);
+    return clampExtent(@min(w, sane(a)), n.style.min_width, n.style.max_width);
+}
+
 /// Flex base width from a decided width/basis, else from the content.
 fn baseWidth(t: *const Tree, id: NodeId) std.mem.Allocator.Error!f32 {
     const n = nodeAt(t, id);
@@ -393,11 +408,19 @@ fn autoHeightAtWidth(scratch: std.mem.Allocator, t: *const Tree, id: NodeId, out
 }
 
 /// The cross-axis border-box size of a child, given its final main-axis size, when its cross length is `auto`.
-fn crossAuto(scratch: std.mem.Allocator, t: *const Tree, id: NodeId, main_size: f32, main_ax: Axis) std.mem.Allocator.Error!f32 {
+/// `cross_avail` is the containing content box on the cross axis, which a cross `.auto` width is clamped to.
+fn crossAuto(
+    scratch: std.mem.Allocator,
+    t: *const Tree,
+    id: NodeId,
+    main_size: f32,
+    main_ax: Axis,
+    cross_avail: ?f32,
+) std.mem.Allocator.Error!f32 {
     return if (main_ax == .x)
         autoHeightAtWidth(scratch, t, id, main_size)
     else
-        autoWidth(t, id);
+        fitWidth(t, id, cross_avail);
 }
 
 /// The cross-axis extent of one line. A single-line container (`wrap == false`) with a definite cross content
@@ -424,14 +447,16 @@ fn lineCrossSize(
         const cross_size = if (decided) |v|
             clampExtent(v, minOn(c.style, cross_ax), maxOn(c.style, cross_ax))
         else
-            try crossAuto(scratch, t, it.id, it.main, main_ax);
+            try crossAuto(scratch, t, it.id, it.main, main_ax, content_cross);
         out = @max(out, cross_size + it.margin_cross);
     }
     return out;
 }
 
-/// The flex base size on `main_ax`: `basis`, then the size on that axis, then the content. `cross_hint` is the
-/// border-box size the child's cross axis will get, which a column's content height needs to wrap text correctly.
+/// The flex base size on `main_ax`: `basis`, then the size on that axis, then the content. The content width of a
+/// row item is fit-content, clamped to `parent_extent`. `cross_hint` is the border-box size the child's cross axis
+/// will get, which a column's content height needs to wrap text correctly; `cross_avail` is the containing content
+/// box across, the width a column's child is clamped to when nothing decides its width before its height.
 fn flexBasis(
     scratch: std.mem.Allocator,
     t: *const Tree,
@@ -440,6 +465,7 @@ fn flexBasis(
     parent_extent: f32,
     definite: bool,
     cross_hint: ?f32,
+    cross_avail: ?f32,
 ) std.mem.Allocator.Error!f32 {
     const n = nodeAt(t, id);
     if (resolveLength(n.style.basis, parent_extent, definite)) |v| {
@@ -449,8 +475,8 @@ fn flexBasis(
         return clampExtent(v, minOn(n.style, main_ax), maxOn(n.style, main_ax));
     }
     const content = switch (main_ax) {
-        .x => try autoWidth(t, id),
-        .y => try autoHeightAtWidth(scratch, t, id, cross_hint orelse try autoWidth(t, id)),
+        .x => try fitWidth(t, id, parent_extent),
+        .y => try autoHeightAtWidth(scratch, t, id, cross_hint orelse try fitWidth(t, id, cross_avail)),
     };
     return clampExtent(content, minOn(n.style, main_ax), maxOn(n.style, main_ax));
 }
@@ -556,6 +582,20 @@ fn distribute(items: []Item, content_main: f32, gap: f32) void {
     for (items) |*it| it.main = clampExtent(it.main, it.min_main, it.max_main);
 }
 
+/// The automatic minimum width of a row item (CSS's content-based minimum): an `.auto` width whose content fits
+/// the space the parent gives it (`avail`) does not shrink below that content, so fit-content acts as a floor.
+/// 0 for a decided width/basis, for heights, and for content wider than the space (those shrink as usual).
+fn autoMinMain(t: *const Tree, id: NodeId, main_ax: Axis, avail: f32) std.mem.Allocator.Error!f32 {
+    if (main_ax != .x) return 0;
+    const n = nodeAt(t, id);
+    if (resolveLength(n.style.basis, avail, true) != null) return 0;
+    if (resolveLength(n.style.width, avail, true) != null) return 0;
+    const content = try autoWidth(t, id);
+    if (content > sane(avail) + fit_epsilon) return 0;
+    const max = maxOn(n.style, .x) orelse max_size;
+    return @min(content, sane(max));
+}
+
 /// Solves the main axis: bases, line breaks, then grow/shrink per line. When `content_h` is null a column's main
 /// axis is content-sized, so there is no free space to distribute and nothing to wrap against.
 fn arrange(
@@ -578,13 +618,13 @@ fn arrange(
         const cs = nodeAt(t, cid).style;
         if (!isInFlow(cs)) continue;
         const hint = crossHint(cs, n.style, cross_extent);
-        const basis = try flexBasis(scratch, t, cid, main_ax, content_main, main_definite, hint);
+        const basis = try flexBasis(scratch, t, cid, main_ax, content_main, main_definite, hint, cross_extent);
         try items.append(scratch, .{
             .id = cid,
             .style = cs,
             .basis = basis,
             .main = basis,
-            .min_main = if (minOn(cs, main_ax)) |v| sane(v) else 0,
+            .min_main = if (minOn(cs, main_ax)) |v| sane(v) else try autoMinMain(t, cid, main_ax, content_main),
             .max_main = if (maxOn(cs, main_ax)) |v| sane(v) else max_size,
             .margin_main = marginOn(cs, main_ax),
             .margin_cross = marginOn(cs, cross_ax),
@@ -705,7 +745,7 @@ fn layoutChildren(
             } else if (alignment == .stretch) {
                 cross_size = clampExtent(sane(line_cross - it.margin_cross), minOn(c.style, cross_ax), maxOn(c.style, cross_ax));
             } else {
-                cross_size = try crossAuto(scratch, t, it.id, it.main, main_ax);
+                cross_size = try crossAuto(scratch, t, it.id, it.main, main_ax, content_cross);
             }
 
             const outer_cross = cross_size + it.margin_cross;
