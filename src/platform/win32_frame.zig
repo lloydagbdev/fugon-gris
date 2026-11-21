@@ -1,4 +1,4 @@
-//! Windows only: the system frame of a frameless window.
+//! Windows only: the system frame of a frameless window (docs/FRAMELESS.md, "On Windows today").
 //!
 //! An undecorated window is a bare `WS_POPUP`, which the system will not resize, snap or
 //! tile. This puts the frame's *behaviour* back and leaves its *looks* out: the window gets the
@@ -42,7 +42,7 @@ pub const State = struct {
     active: bool = true,
 };
 
-const prop_name = std.unicode.utf8ToUtf16LeStringLiteral("gris.frame");
+const prop_name = std.unicode.utf8ToUtf16LeStringLiteral("fugon.frame");
 
 /// Subclasses `hwnd`: frame styles back, client area = window, a shadow from DWM.
 /// Call once, right after the window is created.
@@ -82,7 +82,7 @@ fn clientSize(hwnd: HWND) struct { w: i32, h: i32 } {
 
 /// After the frame changed, sizes the window so its client area is `client` again: a window made
 /// with a system frame is as big as its client plus that frame, so dropping the frame without
-/// this made it bigger by the frame, and an app that saved that size grew the window at
+/// this made it bigger by the frame, and the Desktop saved that size and grew the window at
 /// every start. This is also the resize the GL drawable needs to follow (see `nudgeDrawable`). A
 /// maximized window is left alone.
 fn keepClient(hwnd: HWND, client: anytype, maximized: bool) void {

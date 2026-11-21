@@ -6,7 +6,8 @@
 //! app must drop it from the set once it has read to the end.
 const std = @import("std");
 
-/// How many descriptors can be watched; more are not watched.
+/// How many descriptors can be watched (`Context.max_watch_fds`, which an app checks its
+/// needs against); more are not watched.
 pub const max = 128;
 var set: [max]i32 = undefined;
 var count: usize = 0;

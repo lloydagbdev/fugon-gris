@@ -26,13 +26,14 @@ pub const KeyEvent = struct {
 /// What the window reports, one value per event. Typed and ready to switch on.
 pub const Input = union(enum) {
     key: KeyEvent,
-    /// Committed text, one codepoint (a composition in progress is not reported here).
+    /// Committed text, one codepoint (a composition in progress is `Context.preedit`).
     text: u21,
     scroll: struct { x: f32, y: f32, mods: Mods },
     button: struct { button: MouseButton, pressed: bool, x: f32, y: f32, mods: Mods },
     focus: bool,
-    /// The user asked to close this window (close button, window manager). Nothing closes it until the app
-    /// destroys the window.
+    /// The user closed this window (the context is bound to it). The window goes, unless the app calls
+    /// `Context.keepOpen` while handling this; with `Config.close` `.main` closing the main window also
+    /// ends the run. Not sent for `Context.closeWindow`, which the app asked for.
     close,
 };
 

@@ -385,7 +385,7 @@ const VK_F12 = 0x7B;
 const VK_ADD = 0x6B;
 const VK_SUBTRACT = 0x6D;
 
-const class_name_w = [_:0]u16{ 'g', 'r', 'i', 's', '_', 'w', 'i', 'n', 'd', 'o', 'w' };
+const class_name_w = [_:0]u16{ 'g', 'l', 's', 't', 'a', 'c', 'k', '_', 'w', 'i', 'n', 'd', 'o', 'w' };
 
 var wglCreateContextAttribsARB: ?PFNWGLCREATECONTEXTATTRIBSARBPROC = null;
 var wglSwapIntervalEXT: ?PFNWGLSWAPINTERVALEXTPROC = null;
@@ -598,7 +598,7 @@ pub const Window = struct {
         wc.lpfnWndProc = &wndProc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(null, @ptrFromInt(IDC_ARROW));
-        // Erase unpainted areas black (apps usually draw dark); without a brush the
+        // Erase unpainted areas black (the editor is dark); without a brush the
         // client shows the system default (white) before the first GL frame.
         wc.hbrBackground = if (GetStockObject(BLACK_BRUSH)) |b| @ptrCast(b) else null;
         wc.lpszClassName = &class_name_w;
@@ -606,7 +606,8 @@ pub const Window = struct {
         // a bitmap on a screen of another scale. Refused (already set by a manifest, or an older
         // Windows): fine, it stays as it was.
         _ = SetProcessDpiAwarenessContext(@ptrFromInt(DPI_PER_MONITOR_V2));
-        // the class is registered once for the process: a second window finds it there, and registering it again fails, which is how the second
+        // the class is registered once for the process: a second window (the Desktop opens up
+        // to eight) finds it there, and registering it again fails, which is how the second
         // window used to fail to open
         if (!g_class_registered) {
             if (RegisterClassExW(&wc) == 0) return error.WindowCreationFailed;
@@ -655,7 +656,7 @@ pub const Window = struct {
             if (pf == 0 or SetPixelFormat(hdc, pf, &pfd) == 0) return error.WindowCreationFailed;
 
             // A later window draws with the first one's context: the renderer's shaders, buffers
-            // and textures live there, and a context of its own would be empty (a black
+            // and font atlas live there, and a context of its own would be empty (a black
             // window). Every window has the same pixel format, which is what makes this legal.
             if (g_glrc) |shared| {
                 if (wglMakeCurrent(hdc, shared) == 0) return error.WindowCreationFailed;

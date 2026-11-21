@@ -1,5 +1,5 @@
 //! `geom`: rectangles and the values that go with them. Logical pixels, origin top-left, y down. It imports `std`
-//! only, so state code can share the types without importing a window toolkit.
+//! only, so a model can share the types without importing a window toolkit.
 const rect = @import("geom/rect.zig");
 
 /// A rectangle in logical pixels; the type every layout function and signature uses.

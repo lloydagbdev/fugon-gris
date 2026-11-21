@@ -108,7 +108,7 @@ pub const Window = struct {
     resize_border: f32,
     regions: [types.hit.max_regions]Region = undefined,
     region_len: usize = 0,
-    /// Bumped by every `setRegions`.
+    /// Bumped by every `setRegions`: see `Context.regionsVersion`.
     regions_version: u32 = 0,
     press: ?Press = null,
     /// Windows: the subclass that gives a frameless window the system's move, size and snap.
@@ -212,10 +212,13 @@ pub const Window = struct {
         // poll; those entries stay.
         // (Windows only: elsewhere nothing calls back into a window between its polls, and what
         // the app pushed after the last one has always been dropped here)
-        if (is_windows) self.dropDelivered() else {
-            self.queue_len = 0;
-            self.delivered = 0;
+        const keep = if (is_windows) self.queue_len -| self.delivered else 0;
+        if (keep > 0 and self.delivered > 0) {
+            std.mem.copyForwards(Event, self.queue[0..keep], self.queue[self.delivered..self.queue_len]);
+            std.mem.copyForwards(f64, self.times[0..keep], self.times[self.delivered..self.queue_len]);
         }
+        self.queue_len = keep;
+        self.delivered = 0;
         const alive = switch (self.os) {
             inline else => |*w| w.pump(),
         };
@@ -283,20 +286,9 @@ pub const Window = struct {
         if (!is_windows or self.os != .win32) return;
         const w = &self.os.win32;
         w.updateClientSize();
-        self.dropDelivered();
-        self.take(w.width, w.height, w.width, w.height, 1, &.{});
-    }
-
-    /// Drops the events already served and keeps the ones pushed since (the frameless Windows frame pushes
-    /// presses and releases from inside the pump).
-    fn dropDelivered(self: *Window) void {
-        const keep = self.queue_len -| self.delivered;
-        if (keep > 0 and self.delivered > 0) {
-            std.mem.copyForwards(Event, self.queue[0..keep], self.queue[self.delivered..self.queue_len]);
-            std.mem.copyForwards(f64, self.times[0..keep], self.times[self.delivered..self.queue_len]);
-        }
-        self.queue_len = keep;
+        self.queue_len = 0;
         self.delivered = 0;
+        self.take(w.width, w.height, w.width, w.height, 1, &.{});
     }
 
     /// `mousePos` after the pointer left the window: outside every rectangle of the body.

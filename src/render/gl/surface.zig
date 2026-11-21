@@ -58,7 +58,7 @@ pub const Surface = struct {
     last_h: c_int = 0,
     frame_open: bool = false,
 
-    /// Heap-allocated: the renderer's address must stay stable, since callers may keep a pointer to it.
+    /// Heap-allocated: the glyph atlas keeps a pointer to the renderer.
     pub fn create(alloc: std.mem.Allocator, native: Native, w: c_int, h: c_int) !*Surface {
         var off: ?offscreen.Target = null;
         switch (native) {

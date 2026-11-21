@@ -1,4 +1,4 @@
-/* gris DirectWrite shim — COM, now C++.
+/* glstack DirectWrite shim — COM, now C++.
  *
  * C++ (not C) because grayscale antialiasing comes from IDWriteFactory3's
  * CreateGlyphRunAnalysis, which *overloads* the base method name — not

@@ -9,7 +9,7 @@ const gl = @import("api.zig");
 
 /// A float RGBA colour in the form the GL shaders use.
 pub const Color = struct { r: f32, g: f32, b: f32, a: f32 = 1.0 };
-/// An opaque GL texture handle; 0 means "none".
+/// An opaque GL texture handle; 0 means "none" to the atlas.
 pub const Texture = u32;
 
 /// What a texture holds per pixel: one coverage byte, or RGBA (also the LCD text atlas, whose RGB is the

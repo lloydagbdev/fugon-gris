@@ -4,12 +4,5 @@
     .version = "0.0.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
-    .paths = .{
-        "build.zig",
-        "build.zig.zon",
-        "build",
-        "src",
-        "docs",
-        "README.md",
-    },
+    .paths = .{ "build.zig", "build.zig.zon", "build", "src", "examples", "docs", "README.md" },
 }

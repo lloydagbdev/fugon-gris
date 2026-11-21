@@ -1,6 +1,6 @@
 //! What a point of a frameless window means to the system: the title bar that moves it, the
 //! borders that resize it, the buttons it knows by name. Pure data and one lookup, shared by
-//! every backend.
+//! every backend (docs/FRAMELESS.md).
 
 /// A part of a window, in the system's vocabulary.
 pub const Hit = enum {
