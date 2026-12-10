@@ -71,3 +71,7 @@ window system and writes the last frame to a file.
 - Anything that speaks the fugon protocol. The desktop's `painter` is the join between a protocol picture and a
   `gris.grid`.
 - macOS: there is a placeholder backend and no real one.
+
+## Design
+
+What exists (this shape and the earlier one, `b9e9e9c`), the gaps and the plan for the rework: [docs/design.md](docs/design.md).
