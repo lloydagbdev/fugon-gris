@@ -123,6 +123,7 @@ pub const Engine = struct {
     linux_backend: config.LinuxBackend,
     scale_override: f32,
     opacity: f32,
+    icons: []const @import("../platform/icon.zig").Icon,
     /// The main window's framebuffer size (what a screenshot and `readPixels` read).
     fb: window.Size = .{ .w = 0, .h = 0 },
 
@@ -154,6 +155,7 @@ pub const Engine = struct {
             .opacity = cfg.opacity,
         });
         errdefer win.destroy();
+        win.setIcons(cfg.icons);
         const frame = config.resolveFrame(cfg.frame, win.frameCaps());
         if (cfg.frame == .auto and frame != .system) win.setDecorations(false);
         win.poll(); // the size the system actually gave
@@ -179,6 +181,7 @@ pub const Engine = struct {
             .linux_backend = cfg.linux_backend,
             .scale_override = cfg.scale_override,
             .opacity = cfg.opacity,
+            .icons = cfg.icons,
             .cx = .{
                 .gpa = gpa,
                 .theme = cfg.theme,
@@ -245,6 +248,7 @@ pub const Engine = struct {
             .opacity = e.opacity,
         });
         errdefer win.destroy();
+        win.setIcons(e.icons);
         win.poll();
         const st = try e.gpa.create(WinState);
         st.* = .{ .id = id, .win = win, .frame_mode = main.frame_mode, .fb = win.framebufferSize() };

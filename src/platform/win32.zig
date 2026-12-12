@@ -169,6 +169,8 @@ const WS_EX_LAYERED: usize = 0x00080000;
 const LWA_ALPHA: u32 = 0x2;
 extern "user32" fn GetKeyState(c_int) callconv(.winapi) i16;
 extern "user32" fn SetWindowTextW(HWND, [*:0]const u16) callconv(.winapi) BOOL;
+extern "user32" fn CreateIcon(?HINSTANCE, c_int, c_int, u8, u8, [*]const u8, [*]const u8) callconv(.winapi) ?HICON;
+extern "user32" fn SendMessageW(HWND, UINT, WPARAM, LPARAM) callconv(.winapi) LRESULT;
 extern "user32" fn ScreenToClient(HWND, *POINT) callconv(.winapi) BOOL;
 extern "user32" fn GetCursorPos(*POINT) callconv(.winapi) BOOL;
 extern "user32" fn ClientToScreen(HWND, *POINT) callconv(.winapi) BOOL;
@@ -857,6 +859,25 @@ pub const Window = struct {
             pt.x >= origin.x + rc.right or
             pt.y >= origin.y + rc.bottom) return;
         _ = SetCursor(cur);
+    }
+
+    /// The title bar's small icon (nearest 16 px) and the taskbar's and Alt+Tab's big one (nearest 32 px).
+    pub fn setIcons(self: *Window, icons: []const @import("icon.zig").Icon) void {
+        const WM_SETICON: UINT = 0x0080;
+        const kinds = [_]struct { which: WPARAM, want: u32 }{ .{ .which = 0, .want = 16 }, .{ .which = 1, .want = 32 } };
+        for (kinds) |k| {
+            const icon = @import("icon.zig").pick(icons, k.want) orelse continue;
+            const colour = @import("icon.zig").bgra(std.heap.page_allocator, icon) catch continue;
+            defer std.heap.page_allocator.free(colour);
+            // the AND mask: one bit a pixel, rows padded to 16 bits; all zero, the alpha channel does the cutting
+            const mask_len = ((@as(usize, icon.w) + 15) / 16) * 2 * icon.h;
+            const mask = std.heap.page_allocator.alloc(u8, mask_len) catch continue;
+            defer std.heap.page_allocator.free(mask);
+            @memset(mask, 0);
+            const hicon = CreateIcon(null, @intCast(icon.w), @intCast(icon.h), 1, 32, mask.ptr, colour.ptr) orelse continue;
+            // the window keeps using the icon: it is not destroyed here (it lives as long as the window)
+            _ = SendMessageW(self.hwnd, WM_SETICON, k.which, @bitCast(@intFromPtr(hicon)));
+        }
     }
 
     /// Sets the window title.

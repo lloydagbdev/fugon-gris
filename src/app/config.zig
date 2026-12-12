@@ -2,6 +2,7 @@
 //! (the debug switches that can override a few fields are applied in one place, `debug.zig`).
 const window_event = @import("../platform/event.zig");
 const theme_mod = @import("../render/paint/theme.zig");
+const icon_mod = @import("../platform/icon.zig");
 
 /// Where the title bar and borders come from now: drawn by the app (`custom`, see `chrome.zig`), by the
 /// desktop (`system`), or nowhere (`none`: a borderless window, with no bar; the resize band along its
@@ -59,6 +60,9 @@ pub const Config = struct {
     /// What the window system matches against a launcher: the `.desktop` file name on Wayland, WM_CLASS on X11, for
     /// taskbar grouping, the icon and window rules. Set it to the app's own name.
     app_id: [:0]const u8 = "app",
+    /// The window's icon at one or more sizes (the system takes the one it needs; give a small and a large one). It must outlive `run`:
+    /// embed it. Used on X11 and Windows; on Wayland the desktop takes the icon from the launcher entry that matches `app_id`.
+    icons: []const icon_mod.Icon = &.{},
     /// The environment switches (`debug.zig`) are this prefix and `_HEADLESS`, `_SHOT`, `_SCALE`, `_LINUX_BACKEND`.
     /// An app sets its own, so two apps built on the library do not read each other's switches.
     env_prefix: []const u8 = "GFX",

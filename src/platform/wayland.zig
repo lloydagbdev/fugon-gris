@@ -912,6 +912,9 @@ pub const Window = struct {
         _ = c.eglSwapInterval(i.egl_display, interval);
     }
 
+    /// The desktop takes a Wayland window's icon from the launcher entry that matches its app id; there is nothing to send here.
+    pub fn setIcons(_: *Window, _: []const @import("icon.zig").Icon) void {}
+
     pub fn setTitle(self: *Window, title: [:0]const u8) void {
         self.w.title = title;
         if (self.w.toplevel) |t| c.xdg_toplevel_set_title(t, title.ptr);

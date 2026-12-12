@@ -13,6 +13,7 @@ const types = @import("event.zig");
 const time = @import("time.zig");
 const headless = @import("headless.zig");
 const native_mod = @import("native.zig");
+const icon_mod = @import("icon.zig");
 
 const is_windows = builtin.os.tag == .windows;
 const x11 = if (is_windows) struct {} else @import("x11.zig");
@@ -396,6 +397,12 @@ pub const Window = struct {
     pub fn setTitle(self: *Window, title: [:0]const u8) void {
         switch (self.os) {
             inline else => |*w| w.setTitle(title),
+        }
+    }
+
+    pub fn setIcons(self: *Window, icons: []const icon_mod.Icon) void {
+        switch (self.os) {
+            inline else => |*w| w.setIcons(icons),
         }
     }
 

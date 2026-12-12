@@ -24,6 +24,8 @@ const ctx = @import("app/context.zig");
 pub const run = loop.run;
 /// What `run` needs before it starts.
 pub const Config = loop.Config;
+/// One size of a window icon (`Config.icons`): RGBA pixels.
+pub const Icon = @import("platform/icon.zig").Icon;
 /// What an app asks of the window and the platform; handed to `input` and `update`.
 pub const Context = ctx.Context;
 /// What `draw` receives: data about the frame, no drawing methods and no way to change the window.
@@ -161,6 +163,7 @@ pub const testing = struct {
 test {
     // a test in a file nothing names is never collected: name every file here
     _ = @import("geom.zig");
+    _ = @import("platform/icon.zig");
     _ = @import("grid.zig");
     _ = @import("input/keys.zig");
     _ = @import("input/pointer.zig");

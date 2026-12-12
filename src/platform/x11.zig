@@ -537,6 +537,19 @@ pub const Window = struct {
         }
     }
 
+    /// `_NET_WM_ICON`: what the taskbar and the window switcher show when there is no launcher entry to take the icon from.
+    pub fn setIcons(self: *Window, icons: []const @import("icon.zig").Icon) void {
+        const words = @import("icon.zig").netWmIcon(std.heap.page_allocator, icons) catch return;
+        defer std.heap.page_allocator.free(words);
+        if (words.len == 0) return;
+        // Xlib reads a 32-bit property from an array of C longs, whatever their size
+        const longs = std.heap.page_allocator.alloc(c_ulong, words.len) catch return;
+        defer std.heap.page_allocator.free(longs);
+        for (words, longs) |w, *l| l.* = w;
+        const prop = c.XInternAtom(self.dpy, "_NET_WM_ICON", c.False);
+        _ = c.XChangeProperty(self.dpy, self.win, prop, XA_CARDINAL, 32, PropModeReplace, @ptrCast(longs.ptr), @intCast(longs.len));
+    }
+
     pub fn setTitle(self: *Window, title: [:0]const u8) void {
         _ = c.XStoreName(self.dpy, self.win, title.ptr); // WM_NAME (Latin-1)
         // And _NET_WM_NAME as UTF8_STRING, so titles that are not Latin-1 (the

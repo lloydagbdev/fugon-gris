@@ -40,6 +40,7 @@ pub const Window = struct {
         return true;
     }
     pub fn setTitle(_: *Window, _: [:0]const u8) void {}
+    pub fn setIcons(_: *Window, _: []const @import("icon.zig").Icon) void {}
     pub fn setCursor(_: *Window, _: types.Cursor) void {}
     pub fn setOpacity(_: *Window, _: f32) void {}
     pub fn setDecorations(_: *Window, _: bool) void {}
